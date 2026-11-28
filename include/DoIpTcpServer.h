@@ -39,6 +39,7 @@
 #include "OpPermission.h"
 #include "DidPolicy.h"           // M31：DID 白名单（读什么也分档）
 #include "DenyLedger.h"          // M33：越权账（谁在试探什么，挡了多少次）
+#include "DenyStream.h"          // M36：流式账（一条一行，边写边落，逐行自证）
 #include "SlotLedger.h"          // M29：位子租约账（把 ECU 的"第几号位子"还原成"哪台 SA"）
 #include "StreamLedger.h"   // M12：边收边发的记账（纯逻辑）
 #include "TesterRegistry.h" // M13：实体级的 tester 地址仲裁（纯逻辑）
@@ -99,6 +100,10 @@ struct TcpServerConfig
     //   非空才记（不记就不占内存）；账只记"被网关挡回"，ECU 自己拒的不算。
     //   挡回有三种来源：服务号档不够 / DID 抬档 / 响应侧拦（M32）；三种分开记。
     std::string       denyLedgerPath;
+    // ---- M36：流式账（一条挡回一行，追加写 + 立刻 fflush）----
+    //   与聚合账可以同时开：一个给"事后阅读"，一个给"现场留痕"。
+    //   必须配 --deny-sign-key：每行不签名，流式账就没法逐行自证，也就失去意义。
+    std::string       denyStreamPath;
 
     // M6：谁能当诊断目标。为空 = 只认 entityAddress 自己（M3 语义）。
     std::function<bool (std::uint16_t)> targetKnown;
@@ -187,6 +192,8 @@ public:
         return haveDenySignKey_ ? denyLedger_.saveSigned (path, denySignKey_, why)
                                 : denyLedger_.save (path, why);
     }
+    // M36：流式账是**边写边落**的，退出时不用再存，只需要报"写了多少条 / 失败几次"。
+    const deny::DenyStream &denyStream () const { return denyStream_; }
     std::size_t opDenied () const { return opDenied_; }
     std::size_t opDeniedRead () const { return opDeniedRead_; }
     std::size_t opDeniedWrite () const { return opDeniedWrite_; }
@@ -272,6 +279,7 @@ private:
     deny::DenyLedger denyLedger_;         // M33：越权账（聚合，最多 32 条）
     auth::Secret    denySignKey_{};       // M35：账的签名密钥（不给就写 v1）
     bool            haveDenySignKey_ = false;
+    deny::DenyStream denyStream_;         // M36：流式账（一条挡回一行，边写边落）
     std::size_t     opDenied_       = 0;
     std::size_t     opDeniedRead_   = 0;
     std::size_t     opDeniedWrite_  = 0;

@@ -122,6 +122,25 @@ bool DoIpTcpServer::open (std::string &err)
     const int flags = ::fcntl (listenFd_, F_GETFL, 0);
     if (flags >= 0) ::fcntl (listenFd_, F_SETFL, flags | O_NONBLOCK);
 
+    // M36：流式账。打不开就整台起不来 —— 用户明确要了这条账，
+    //   静默降级成"没账"等于骗他；而且它必须配签名密钥，没密钥的流式账没有意义。
+    if (!cfg_.denyStreamPath.empty ())
+    {
+        if (!haveDenySignKey_)
+        {
+            err = "流式账要求签名密钥（--deny-stream 必须配 --deny-sign-key）";
+            close ();
+            return false;
+        }
+        std::string sw;
+        if (!denyStream_.open (cfg_.denyStreamPath, denySignKey_, sw))
+        {
+            err = "流式账打不开：" + sw;
+            close ();
+            return false;
+        }
+    }
+
     sockaddr_in actual;
     std::memset (&actual, 0, sizeof (actual));
     socklen_t len = sizeof (actual);
@@ -138,6 +157,8 @@ bool DoIpTcpServer::open (std::string &err)
 
 void DoIpTcpServer::close ()
 {
+    // M36：流式账跟着 server 关（已写的行不受影响：每行写完就 fflush 过）。
+    denyStream_.close ();
 #if DOIP_HAS_POSIX
     for (auto &c : conns_)
     {
@@ -509,6 +530,11 @@ bool DoIpTcpServer::handleConn (Conn &c)
                                           d.have,
                                           byDid ? deny::Reason::DidLevel : deny::Reason::OpTier,
                                           deny::nowSec ());
+                    // M36：同一次挡回也进流式账（一条一行）。没开流式账时 append 直接返回。
+                    //   ★ 与聚合账同时记账不冲突：一个给"事后阅读"，一个给"现场留痕"。
+                    denyStream_.append (o.sourceAddress, info.sid, did.isRead ? did.did : 0, need,
+                                        d.have, byDid ? deny::Reason::DidLevel : deny::Reason::OpTier,
+                                        deny::nowSec ());
 
                     DiagnosticMessage deny;
                     deny.sourceAddress = o.targetAddress;   // 代那台 ECU 说话，源写 ECU
@@ -774,6 +800,14 @@ bool DoIpTcpServer::responseDenied (std::uint16_t sa, const std::vector<std::uin
     {
         const std::uint8_t sid = uds.empty () ? 0x00 : uds[0];
         denyLedger_.note (sa, sid, di.did, need, d.have, deny::Reason::RespDid, deny::nowSec ());
+        // M36：响应侧挡回也进流式账。
+        denyStream_.append (sa, sid, di.did, need, d.have, deny::Reason::RespDid, deny::nowSec ());
+    }
+    else
+    {
+        // 只开了流式账也得记（两个开关各自独立，不该因为没开聚合账就漏掉流式账）。
+        const std::uint8_t sid = uds.empty () ? 0x00 : uds[0];
+        denyStream_.append (sa, sid, di.did, need, d.have, deny::Reason::RespDid, deny::nowSec ());
     }
     return true;
 }

@@ -27,6 +27,7 @@
 // ============================================================================
 #include "DenyLedger.h"
 #include "DenyMerge.h"
+#include "DenyStream.h"
 #include "DidPolicy.h"
 #include "OpPermission.h"
 
@@ -42,12 +43,14 @@ static void usage (const char *me)
     std::fprintf (stderr,
                   "用法：%s --ledger <网关的越权账文件> [--key <64hex>] [--top N]\n"
                   "      %s --merge <账1> <账2> ... [--key <64hex>] [--top N]\n"
-                  "      --ledger：单份账（一次运行）\n"
-                  "      --merge ：多份账合并（只看计数分布，时间秒不可跨运行比）\n"
-                  "      --key   ：账的签名密钥（64 位十六进制）。给了就验：\n"
-                  "                DOIPDENY 2 验不过 = 坏账（退 1）；不给 = v2 读得通但只是「未验证」\n"
+                  "      %s --stream <网关的流式账文件> [--key <64hex>] [--top N]\n"
+                  "      --ledger：单份聚合账（一次运行，带秒区间）\n"
+                  "      --merge ：多份聚合账合并（只看计数分布，时间秒不可跨运行比）\n"
+                  "      --stream：流式账（一条挡回一行，逐行带 MAC；能验「有没有缺行」）\n"
+                  "      --key   ：签名密钥（64 位十六进制）。给了就验：\n"
+                  "                聚合账验 SIG（M35）、流式账验每行 MAC（M36）\n"
                   "      --top   ：明细里最多列前 N 条（按次数降序），默认全部\n",
-                  me, me);
+                  me, me, me);
 }
 
 // 签名这一行要说清三态，别让人把"没验"当成"验过了"。
@@ -284,10 +287,118 @@ static int printMerge (const std::vector<std::string> &paths, long top, const au
     return 0;
 }
 
+// 流式账的正文（M36）。与聚合账的区别一句话：**一条一行，不聚合、不丢、每行自带秒**。
+static int printStream (const std::string &path, long top, const auth::Secret *key)
+{
+    deny::StreamLedger S;
+    std::string why;
+    if (!deny::StreamLedger::load (path, S, why, key))
+    {
+        std::fprintf (stderr, "流式账读不出来：%s\n", why.c_str ());
+        if (key != nullptr)
+            std::fprintf (stderr, "  （已经用 --key 验过：要么某行被改过，要么缺了行，要么不是这把密钥）\n");
+        return 1;
+    }
+
+    std::printf ("流式账：%s\n", path.c_str ());
+    if (S.size () == 0)
+    {
+        std::printf ("完整性：头行在，但一条挡回都没有（这是结论，不是文件坏了）\n");
+        return 0;
+    }
+
+    std::printf ("完整性：共 %zu 条，序号 1–%zu 连续（没有缺行，也没有重排）\n", S.size (), S.lastSeq ());
+    if (S.verified ())
+        std::printf ("签名：通过（每行 MAC 都对得上：%zu/%zu）\n", S.size (), S.size ());
+    else
+        std::printf ("签名：未验证（%zu 行都带 MAC，但没给 --key —— 读得通，「没被改过」这条悬着）\n",
+                     S.size ());
+    if (S.tailPartial () > 0)
+        std::printf ("尾部：有 1 行没写完（进程死在写它那一刻，已忽略 —— 不是坏账，但也别把它算进任何统计）\n");
+    else
+        std::printf ("尾部：没有未写完的行\n");
+
+    std::printf ("合计：%llu 次挡回（一条一行，不聚合、不丢弃）\n",
+                 static_cast<unsigned long long> (S.totalHits ()));
+    std::printf ("时间：本次运行第 %u–%u 秒（同一次运行内可比；跨运行不可比 —— 这条口径从 M33 起没变）\n",
+                 static_cast<unsigned> (S.firstSec ()), static_cast<unsigned> (S.lastSec ()));
+
+    std::printf ("按 SA（谁在撞墙）：\n");
+    {
+        std::vector<std::uint16_t> sas;
+        for (const auto &e : S.entries ())
+        {
+            bool seen = false;
+            for (std::uint16_t s : sas) if (s == e.sa) seen = true;
+            if (!seen) sas.push_back (e.sa);
+        }
+        for (std::size_t i = 0; i + 1 < sas.size (); ++i)
+            for (std::size_t j = 0; j + 1 < sas.size () - i; ++j)
+                if (S.hitsOfSa (sas[j]) < S.hitsOfSa (sas[j + 1]))
+                {
+                    const std::uint16_t t = sas[j];
+                    sas[j] = sas[j + 1];
+                    sas[j + 1] = t;
+                }
+        for (std::uint16_t s : sas)
+            std::printf ("  0x%04X：%llu 次\n", static_cast<unsigned> (s),
+                         static_cast<unsigned long long> (S.hitsOfSa (s)));
+    }
+
+    std::printf ("按对象（被试探的是谁）：\n");
+    {
+        std::vector<std::uint16_t> didsList;
+        for (const auto &e : S.entries ())
+        {
+            bool seen = false;
+            for (std::uint16_t d : didsList) if (d == e.did) seen = true;
+            if (!seen) didsList.push_back (e.did);
+        }
+        for (std::size_t i = 0; i + 1 < didsList.size (); ++i)
+            for (std::size_t j = 0; j + 1 < didsList.size () - i; ++j)
+                if (S.hitsOfDid (didsList[j]) < S.hitsOfDid (didsList[j + 1]))
+                {
+                    const std::uint16_t t = didsList[j];
+                    didsList[j] = didsList[j + 1];
+                    didsList[j + 1] = t;
+                }
+        for (std::uint16_t d : didsList)
+        {
+            const std::string label =
+                d != 0 ? "DID " + dids::hex4 (d) + "（" + dids::didName (d) + "）"
+                       : "非 DID 请求（0x2E/0x34/0x31…）";
+            std::printf ("  %s：%llu 次\n", label.c_str (),
+                         static_cast<unsigned long long> (S.hitsOfDid (d)));
+        }
+    }
+
+    // 明细按**时间顺序**，不按次数 —— 流式账的价值是"事情按发生的顺序摆着"。
+    std::printf ("明细（按发生顺序；括号里是第几条）：\n");
+    {
+        const std::size_t n = (top >= 0 && static_cast<std::size_t> (top) < S.size ())
+                                  ? static_cast<std::size_t> (top)
+                                  : S.size ();
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            const deny::StreamEntry &e = S.entries ()[i];
+            const std::string obj = e.did != 0 ? "DID " + dids::hex4 (e.did) + "（" + dids::didName (e.did) + "）"
+                                               : "—";
+            std::printf ("  %zu. 0x%04X 想 0x%02X  %s  %s  第 %u 秒\n", i + 1,
+                         static_cast<unsigned> (e.sa), static_cast<unsigned> (e.sid), obj.c_str (),
+                         deny::reasonName (e.why), static_cast<unsigned> (e.sec));
+        }
+        if (n < S.size ())
+            std::printf ("  …另有 %zu 条未列出（--top 只截明细，上面的汇总仍是全量）\n",
+                         S.size () - n);
+    }
+    return 0;
+}
+
 int main (int argc, char **argv)
 {
     std::string              path;
     std::vector<std::string> mergePaths;
+    std::string              streamPath;
     long                     top = -1;
     auth::Secret             key{};
     bool                     haveKey = false;
@@ -297,6 +408,8 @@ int main (int argc, char **argv)
         const std::string a = argv[i];
         if (a == "--ledger" && i + 1 < argc)
             path = argv[++i];
+        else if (a == "--stream" && i + 1 < argc)
+            streamPath = argv[++i];
         else if (a == "--key" && i + 1 < argc)
         {
             if (!auth::parseSecret (argv[i + 1], key))
@@ -329,15 +442,19 @@ int main (int argc, char **argv)
         else { usage (argv[0]); return 2; }
     }
 
-    if (path.empty () && mergePaths.empty ()) { usage (argv[0]); return 2; }
-    if (!path.empty () && !mergePaths.empty ())
+    const int nSel = (path.empty () ? 0 : 1) + (mergePaths.empty () ? 0 : 1) +
+                     (streamPath.empty () ? 0 : 1);
+    if (nSel == 0) { usage (argv[0]); return 2; }
+    if (nSel > 1)
     {
-        std::fprintf (stderr, "--ledger 与 --merge 只能选一个（一份还是多份，口径不同）\n");
+        std::fprintf (stderr,
+                      "--ledger / --merge / --stream 只能选一个（三种账的口径不同，混着看会误导）\n");
         usage (argv[0]);
         return 2;
     }
 
     const auth::Secret *k = haveKey ? &key : nullptr;
+    if (!streamPath.empty ()) return printStream (streamPath, top, k);
     if (!mergePaths.empty ()) return printMerge (mergePaths, top, k);
 
     deny::DenyLedger L;

@@ -119,6 +119,8 @@ int main (int argc, char **argv)
     //   想用同一把也行，域分离前缀保证两边的值不会撞成一个。
     auth::Secret denySignKey{};
     bool         haveDenySignKey = false;
+    // M36：流式账落盘路径（一条挡回一行，边写边落）。必须配 --deny-sign-key。
+    std::string  denyStreamPath;
     // M30：诊断防火墙。enforceOps 默认关 —— 关着的时候网关不会多看一眼请求内容。
     bool              enforceOps = false;
     ops::PermissionTable opTable;
@@ -155,6 +157,7 @@ int main (int argc, char **argv)
             }
             haveDenySignKey = true;
         }
+        else if (a == "--deny-stream" && i + 1 < argc) denyStreamPath = argv[++i];   // M36：流式账
         // M30：诊断防火墙的三条参数。档位名只认 read / write / flash，
         //   拼错的档名直接退出 —— 权限这种东西，"猜一个差不多的"等于没设。
         else if (a == "--enforce-ops") enforceOps = true;
@@ -354,6 +357,15 @@ int main (int argc, char **argv)
     cfg.didTable   = didTable;
     cfg.didGuardResp = didGuardResp;
     cfg.denyLedgerPath = denyLedgerPath;
+    // M36：流式账。两条硬约束在这里一次说清，别等到服务器 open 时才报：
+    //   ① 必须配签名密钥（每行不签名就没法逐行自证，账也就没有意义）；
+    //   ② 与聚合账可以同时开，但各自独立，不是二选一。
+    if (!denyStreamPath.empty () && !haveDenySignKey)
+    {
+        std::fprintf (stderr, "--deny-stream 必须配 --deny-sign-key（每行自带 MAC 才是这条账的意义）\n");
+        return 2;
+    }
+    cfg.denyStreamPath = denyStreamPath;
 
     // 谁能当诊断目标 = 物理表里有谁 + 功能表里有谁。都不在的 TA 一律 0x8003 0x03。
     cfg.targetKnown = [&table] (std::uint16_t ta) { return table.reachable (ta); };
@@ -433,6 +445,14 @@ int main (int argc, char **argv)
             std::printf ("  账会签名（DOIPDENY 2：SUM 防半截 + SIG 防重算；验账用 doip-deny --key 同一把）\n");
         else
             std::printf ("  账不签名（DOIPDENY 1：SUM 只能防半截文件；加 --deny-sign-key 才带 SIG）\n");
+    }
+    // M36：流式账的横幅。要说清它与聚合账的分工，以及它自己的两个缺口。
+    if (!cfg.denyStreamPath.empty ())
+    {
+        std::printf ("流式账：写到 %s（一条挡回一行，写完立刻落盘；进程被杀也不丢已写的行）\n",
+                     cfg.denyStreamPath.c_str ());
+        std::printf ("  每行自带 MAC（DOIPSTREAM 1 + 序号 1,2,3…；删行会留空档）；"
+                     "不聚合、不套 32 组上限\n");
     }
     // M29：位子账说清楚 —— 账是"谁在什么时候占着哪个位子"，对账工具靠它把 ECU 的位子还原成 SA。
     if (!slotLedgerPath.empty ())
@@ -600,6 +620,16 @@ int main (int argc, char **argv)
                          srv.hasDenySignKey () ? "DOIPDENY 2 已签名" : "DOIPDENY 1 无签名");
         else
             std::printf ("越权账写失败：%s\n", why.c_str ());
+    }
+    // M36：流式账的摘要。**没有"落盘"这一步**——它本来就是边写边落的，
+    //   退出时只需要说"写到第几条、写失败几次"。写失败 ≠ 挡回没发生。
+    if (!cfg.denyStreamPath.empty ())
+    {
+        const deny::DenyStream &ds = srv.denyStream ();
+        std::printf ("流式账：已写到第 %zu 条（%s）\n", ds.written (), cfg.denyStreamPath.c_str ());
+        if (ds.writeFailures () > 0)
+            std::printf ("  ★ 写失败 %zu 次：挡回照旧生效，但这几次没进账 —— 账是残的，别当全的用\n",
+                         ds.writeFailures ());
     }
     // M28：位子账。**没还的**才叫问题 —— 这里报的是"此刻还占着几个"，
     //   正常收尾应该是 0（每条连接断开都还了）。不是 0 就说明有人没还。
