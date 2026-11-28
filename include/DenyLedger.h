@@ -41,6 +41,7 @@
 // ============================================================================
 #include "KeyRingStore.h"   // 复用 keys::checksumOf / keys::parseHex（整套账同一口径）
 #include "OpPermission.h"
+#include "ActivationAuth.h"  // M35：HMAC-SHA256 / auth::Secret / parseSecret
 
 #include <chrono>
 #include <cstddef>
@@ -176,12 +177,27 @@ public:
     }
 
     // 最深的一条（次数最多）。空账返回 nullptr。
+    // 按下标取而不是在 range-for 里 `&e`：后者是 -Wdangling-reference 的已知误报触发点。
     const Entry *worst () const
     {
-        const Entry *w = nullptr;
-        for (const auto &e : entries_)
-            if (w == nullptr || e.count > w->count) w = &e;
-        return w;
+        if (entries_.empty ()) return nullptr;
+        std::size_t best = 0;
+        for (std::size_t i = 1; i < entries_.size (); ++i)
+            if (entries_[i].count > entries_[best].count) best = i;
+        return &entries_[best];
+    }
+
+    // ---- M35：签名的三态（别混成一件事）----
+    //   无签名   —— v1 账：SUM 只能证明"文件没坏"，证明不了"没人改过"
+    //   未验证   —— v2 账但没给密钥：能读，但"可信"这一条悬着
+    //   已验证   —— v2 账 + 密钥对得上：改一行就签不回去
+    bool hasSig () const { return !sig_.empty (); }
+    bool sigVerified () const { return sigVerified_; }
+    std::string sigText () const
+    {
+        if (sig_.empty ()) return "无签名（v1：SUM 只能防手滑，防不了重算）";
+        return sigVerified_ ? "已验证（密钥对得上，账没被改）"
+                            : "有签名，但没给 --key —— 未验证（不是坏账，也不是可信）";
     }
 
     // ---- 落盘 ----
@@ -190,46 +206,32 @@ public:
     // SUM <16hex>
     //   次数用十进制 8 位：聚合账的"次数"是给人看的主数，十进制比十六进制好读；
     //   时间还是十六进制（跟位子账保持一致，也省得解释为什么只有它换了进制）。
-    std::string text () const
+    std::string text () const { return bodyOf ("DOIPDENY 1"); }
+
+    // M35：签名版（DOIPDENY 2）。SUM 留着，因为两者管的不是一件事：
+    //   SUM = "文件是不是半截的"（防手滑、防坏盘）
+    //   SIG = "是不是人改过"        （防重算：改一行再算 SHA-256 是几分钟的事，
+    //                                  但没有密钥就算不出 HMAC）
+    std::string textSigned (const auth::Secret &key) const
     {
-        std::string body = "DOIPDENY 1\n";
-        char buf[96];
-        for (const auto &e : entries_)
-        {
-            std::snprintf (buf, sizeof buf, "D %04X %02X %04X %u %u %u %08llu %08X %08X\n",
-                           static_cast<unsigned> (e.sa), static_cast<unsigned> (e.sid),
-                           static_cast<unsigned> (e.did),
-                           static_cast<unsigned> (static_cast<std::uint8_t> (e.need)),
-                           static_cast<unsigned> (static_cast<std::uint8_t> (e.have)),
-                           static_cast<unsigned> (static_cast<std::uint8_t> (e.why)),
-                           static_cast<unsigned long long> (e.count),
-                           static_cast<unsigned> (e.firstSec), static_cast<unsigned> (e.lastSec));
-            body += buf;
-        }
-        return body + "SUM " + keys::checksumOf (body) + "\n";
+        const std::string body = bodyOf ("DOIPDENY 2");
+        return body + "SIG " + sigHex (key, body) + "\n";
     }
 
     bool save (const std::string &path, std::string &why) const
     {
-        const std::string body = text ();
-        const std::string tmp  = path + ".tmp";
-        std::FILE *f = std::fopen (tmp.c_str (), "wb");
-        if (f == nullptr) { why = "打不开 " + tmp; return false; }
-        const bool w = std::fwrite (body.data (), 1, body.size (), f) == body.size ();
-        std::fclose (f);
-        if (!w) { std::remove (tmp.c_str ()); why = "写 " + tmp + " 失败"; return false; }
-        std::remove (path.c_str ());
-        if (std::rename (tmp.c_str (), path.c_str ()) != 0)
-        {
-            std::remove (tmp.c_str ());
-            why = "rename 到 " + path + " 失败";
-            return false;
-        }
-        return true;
+        return saveText (text (), path, why);
+    }
+
+    bool saveSigned (const std::string &path, const auth::Secret &key, std::string &why) const
+    {
+        return saveText (textSigned (key), path, why);
     }
 
     // 读盘用输出参数（与 SlotLedger 同一个理由：类里不能装一个完整的自己）。
-    static bool parse (const std::string &text, DenyLedger &out, std::string &why)
+    // key 给 nullptr = 不验签名（v2 能读，但只是"未验证"）。
+    static bool parse (const std::string &text, DenyLedger &out, std::string &why,
+                       const auth::Secret *key = nullptr)
     {
         std::vector<std::string> lines;
         {
@@ -251,27 +253,78 @@ public:
             why = "越权账至少要两行（版本行 / SUM），现在 " + std::to_string (lines.size ()) + " 行";
             return false;
         }
-        if (lines[0] != "DOIPDENY 1")
+        const bool v2 = (lines[0] == "DOIPDENY 2");
+        if (!v2 && lines[0] != "DOIPDENY 1")
         {
-            why = "版本行不对（读到「" + lines[0] + "」，只认 DOIPDENY 1）";
+            why = "版本行不对（读到「" + lines[0] + "」，只认 DOIPDENY 1 / 2）";
             return false;
         }
-        const std::string &last = lines.back ();
-        if (last.size () != 20 || last.compare (0, 4, "SUM ") != 0)
+        // 尾部：v1 只有 SUM；v2 是 SUM + SIG（SUM 还在，它管"是不是半截文件"）。
+        const std::string &tail = lines.back ();
+        std::string sumHex;
+        std::string sigGot;
+        if (v2)
         {
-            why = "最后一行不是校验和（读到「" + last + "」）：文件可能是半截的";
-            return false;
+            if (lines.size () < 3)
+            {
+                why = "签名账至少要三行（版本 / SUM / SIG），现在 " + std::to_string (lines.size ()) + " 行";
+                return false;
+            }
+            if (tail.size () != 36 || tail.compare (0, 4, "SIG ") != 0)
+            {
+                why = "最后一行不是签名（读到「" + tail + "」）：文件可能是半截的";
+                return false;
+            }
+            sigGot = tail.substr (4);
+            const std::string &sumLine = lines[lines.size () - 2];
+            if (sumLine.size () != 20 || sumLine.compare (0, 4, "SUM ") != 0)
+            {
+                why = "签名账的倒数第二行不是校验和（读到「" + sumLine + "」）";
+                return false;
+            }
+            sumHex = sumLine.substr (4);
         }
-        std::string body;
-        for (std::size_t i = 0; i + 1 < lines.size (); ++i) body += lines[i] + "\n";
-        if (keys::checksumOf (body) != last.substr (4))
+        else
+        {
+            if (tail.size () != 20 || tail.compare (0, 4, "SUM ") != 0)
+            {
+                why = "最后一行不是校验和（读到「" + tail + "」）：文件可能是半截的";
+                return false;
+            }
+            sumHex = tail.substr (4);
+        }
+
+        // 两段正文不是一回事：
+        //   sumBody = 版本行 + D 行            → SUM 的输入（校验和只覆盖它自己之前）
+        //   sigBody = 版本行 + D 行 + SUM 行   → SIG 的输入（签名必须把校验和也签进去，
+        //                                       否则改账的人改完 D 行再重算 SUM 就等于没签）
+        const std::size_t sumIdx  = v2 ? lines.size () - 2 : lines.size () - 1;
+        const std::size_t dataEnd = sumIdx;   // D 行在 sumIdx 之前结束
+        std::string sumBody;
+        for (std::size_t i = 0; i < sumIdx; ++i) sumBody += lines[i] + "\n";
+        if (keys::checksumOf (sumBody) != sumHex)
         {
             why = "校验和不符：账被改过，或者写了一半";
             return false;
         }
+        std::string sigBody;
+        if (v2)
+            for (std::size_t i = 0; i <= sumIdx; ++i) sigBody += lines[i] + "\n";
+        // 签名：给了密钥就验，验不过整份判坏（"改一行再重算 SUM"在这里走不通）；
+        //       没给密钥但有签名 → 能读，但标成"未验证"（不是坏账，也不是可信）。
+        bool sigOk = false;
+        if (v2 && key != nullptr)
+        {
+            if (!sigEquals (sigHex (*key, sigBody), sigGot))
+            {
+                why = "签名不符：账被改过，或者不是这把密钥签的";
+                return false;
+            }
+            sigOk = true;
+        }
 
         DenyLedger L;
-        for (std::size_t i = 1; i + 1 < lines.size (); ++i)
+        for (std::size_t i = 1; i < dataEnd; ++i)
         {
             const std::string &ln = lines[i];
             if (ln.size () != 47 || ln.compare (0, 2, "D ") != 0)
@@ -317,12 +370,15 @@ public:
             e.lastSec  = static_cast<std::uint32_t> (last2);
             L.entries_.push_back (e);
         }
+        L.sig_         = sigGot;
+        L.sigVerified_ = sigOk;
         out = L;
         why.clear ();
         return true;
     }
 
-    static bool load (const std::string &path, DenyLedger &out, std::string &why)
+    static bool load (const std::string &path, DenyLedger &out, std::string &why,
+                      const auth::Secret *key = nullptr)
     {
         std::FILE *f = std::fopen (path.c_str (), "rb");
         if (f == nullptr)
@@ -335,13 +391,82 @@ public:
         std::size_t n = 0;
         while ((n = std::fread (buf, 1, sizeof buf, f)) > 0) text.append (buf, n);
         std::fclose (f);
-        return parse (text, out, why);
+        return parse (text, out, why, key);
     }
 
 private:
+    // 账正文（版本行 + D 行 + SUM 行）。v1 / v2 只差版本号那一行。
+    std::string bodyOf (const char *ver) const
+    {
+        std::string body = std::string (ver) + "\n";
+        char buf[96];
+        for (const auto &e : entries_)
+        {
+            std::snprintf (buf, sizeof buf, "D %04X %02X %04X %u %u %u %08llu %08X %08X\n",
+                           static_cast<unsigned> (e.sa), static_cast<unsigned> (e.sid),
+                           static_cast<unsigned> (e.did),
+                           static_cast<unsigned> (static_cast<std::uint8_t> (e.need)),
+                           static_cast<unsigned> (static_cast<std::uint8_t> (e.have)),
+                           static_cast<unsigned> (static_cast<std::uint8_t> (e.why)),
+                           static_cast<unsigned long long> (e.count),
+                           static_cast<unsigned> (e.firstSec), static_cast<unsigned> (e.lastSec));
+            body += buf;
+        }
+        return body + "SUM " + keys::checksumOf (body) + "\n";
+    }
+
+    // 临时文件 + rename：半截账不会冒充完整账（与 M23/M29 同一写法）。
+    bool saveText (const std::string &body, const std::string &path, std::string &why) const
+    {
+        const std::string tmp = path + ".tmp";
+        std::FILE *f = std::fopen (tmp.c_str (), "wb");
+        if (f == nullptr) { why = "打不开 " + tmp; return false; }
+        const bool w = std::fwrite (body.data (), 1, body.size (), f) == body.size ();
+        std::fclose (f);
+        if (!w) { std::remove (tmp.c_str ()); why = "写 " + tmp + " 失败"; return false; }
+        std::remove (path.c_str ());
+        if (std::rename (tmp.c_str (), path.c_str ()) != 0)
+        {
+            std::remove (tmp.c_str ());
+            why = "rename 到 " + path + " 失败";
+            return false;
+        }
+        return true;
+    }
+
+    // 签名 = HMAC-SHA256(key, "doip-deny|v2|" + body) 的前 16 字节（32 位十六进制）。
+    //   "doip-deny|v2|" 是**域分离**：同一把 secret 在 M27 拿来签路由激活票，
+    //   两处的值不会撞成一个 —— 否则一张票的 4 字节和一段账的 32 位就被串起来了。
+    static std::string sigHex (const auth::Secret &key, const std::string &body)
+    {
+        static const char *digits = "0123456789abcdef";
+        const std::string msg = "doip-deny|v2|" + body;
+        const Sha256::Digest d =
+            auth::hmacSha256 (key.data (), key.size (), msg.data (), msg.size ());
+        std::string s (32, '0');
+        for (std::size_t i = 0; i < 16; ++i)
+        {
+            s[i * 2]     = digits[(d[i] >> 4) & 0x0F];
+            s[i * 2 + 1] = digits[d[i] & 0x0F];
+        }
+        return s;
+    }
+
+    // 固定时间比较：逐字符累异或，不提前 return（"差在第几位"不该从耗时漏出去）。
+    static bool sigEquals (const std::string &a, const std::string &b)
+    {
+        if (a.size () != b.size ()) return false;
+        unsigned acc = 0;
+        for (std::size_t i = 0; i < a.size (); ++i)
+            acc |= static_cast<unsigned> (static_cast<unsigned char> (a[i] ^ b[i]));
+        return acc == 0;
+    }
+
     std::vector<Entry> entries_;
     std::size_t        droppedEntries_ = 0;
     std::size_t        droppedHits_    = 0;
+    std::string        sig_;           // 空 = v1 无签名；非空 = v2 的 32 位十六进制
+    bool               sigVerified_    = false;
 };
 
 }   // namespace deny

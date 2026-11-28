@@ -23,6 +23,11 @@
 // ★ 丢弃的命中仍然只有数字
 //   每份账丢掉的组，身份已经不存在（M33 的口径），合并只能把数字相加：
 //   "3 份里 2 份有丢弃、共丢 2 组 / 5 次命中"。它们进合计，不进按人/按物。
+//
+// ★ M35：合并也要验签名（可选）
+//   给了 key → 每份都验，任一份签名不符 → 整次失败（和"一份坏"同一个口径）。
+//   没给 key → 带签名的份读得通，但只记"其中有 N 份带签名（未验证）"，
+//              不能因为没给 key 就把整份账判成坏 —— 那是把"没验"当成"验不过"了。
 // ============================================================================
 #include "DenyLedger.h"
 
@@ -73,6 +78,8 @@ public:
             m.droppedEntries_ += src[i].droppedEntries ();
             m.droppedHits_ += src[i].droppedHits ();
             if (src[i].droppedEntries () > 0) m.sourcesWithDrop_ += 1;
+            if (src[i].hasSig ()) m.sigSources_ += 1;
+            if (src[i].sigVerified ()) m.sigVerifiedSources_ += 1;
             for (const auto &e : src[i].entries ())
             {
                 MergedEntry *hit = m.find (e);
@@ -93,8 +100,10 @@ public:
     }
 
     // 读多份文件再合并。**任一份坏就整次失败**，并把坏在第几份说清楚。
+    // key 给 nullptr = 不验签名（带签名的份保留"未验证"状态）。
     static bool loadAll (const std::vector<std::string> &paths, MergedLedger &out,
-                         std::vector<std::size_t> &badIndexes, std::string &why)
+                         std::vector<std::size_t> &badIndexes, std::string &why,
+                         const auth::Secret *key = nullptr)
     {
         badIndexes.clear ();
         why.clear ();
@@ -104,7 +113,7 @@ public:
         {
             DenyLedger l;
             std::string w;
-            if (!DenyLedger::load (paths[i], l, w))
+            if (!DenyLedger::load (paths[i], l, w, key))
             {
                 badIndexes.push_back (i);
                 if (why.empty ())
@@ -126,6 +135,12 @@ public:
     std::size_t         droppedEntries () const { return droppedEntries_; }
     std::size_t         droppedHits () const { return droppedHits_; }
     std::size_t         sourcesWithDrop () const { return sourcesWithDrop_; }
+
+    // M35：这几份里有多少带签名、多少验过了。
+    //   sigSources() > sigVerifiedSources() → 有没验的（没给 key）；
+    //   两者相等 → 要么都验过，要么都没有签名（用 sigSources()==0 区分）。
+    std::size_t sigSources () const { return sigSources_; }
+    std::size_t sigVerifiedSources () const { return sigVerifiedSources_; }
 
     std::uint64_t hitsOfSa (std::uint16_t sa) const
     {
@@ -195,6 +210,8 @@ private:
     std::uint64_t            totalHits_       = 0;
     std::size_t              droppedEntries_  = 0;
     std::size_t              droppedHits_     = 0;
+    std::size_t              sigSources_        = 0;   // 带签名的份数（M35）
+    std::size_t              sigVerifiedSources_ = 0;  // 其中验过的份数
 };
 
 }   // namespace deny

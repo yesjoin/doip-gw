@@ -114,6 +114,11 @@ int main (int argc, char **argv)
     bool stampSa = false;        // M28：把"谁"写成 CAN 源地址（默认关 = 透明桥接）
     std::string slotLedgerPath;  // M29：位子租约账落盘的路径（不写 = 不落盘）
     std::string denyLedgerPath;  // M33：越权账落盘的路径（不写 = 不落盘）
+    // M35：账的签名密钥。**与 --tester-key 分开一个参数**：
+    //   一把管"谁能激活"，一把管"这段账是谁写的"，语义不同就该分开；
+    //   想用同一把也行，域分离前缀保证两边的值不会撞成一个。
+    auth::Secret denySignKey{};
+    bool         haveDenySignKey = false;
     // M30：诊断防火墙。enforceOps 默认关 —— 关着的时候网关不会多看一眼请求内容。
     bool              enforceOps = false;
     ops::PermissionTable opTable;
@@ -139,6 +144,17 @@ int main (int argc, char **argv)
         else if (a == "--stamp-sa")                 stampSa = true;   // M28：在位子上写源地址
         else if (a == "--slot-ledger" && i + 1 < argc) slotLedgerPath = argv[++i];   // M29：位子账
         else if (a == "--deny-ledger" && i + 1 < argc) denyLedgerPath = argv[++i];   // M33：越权账
+        else if (a == "--deny-sign-key" && i + 1 < argc)                            // M35：账的签名密钥
+        {
+            const std::string hex = argv[++i];
+            if (!auth::parseSecret (hex, denySignKey))
+            {
+                std::fprintf (stderr, "--deny-sign-key 要 64 位十六进制（32 字节），收到 %zu 个字符\n",
+                             hex.size ());
+                return 2;
+            }
+            haveDenySignKey = true;
+        }
         // M30：诊断防火墙的三条参数。档位名只认 read / write / flash，
         //   拼错的档名直接退出 —— 权限这种东西，"猜一个差不多的"等于没设。
         else if (a == "--enforce-ops") enforceOps = true;
@@ -343,6 +359,8 @@ int main (int argc, char **argv)
     cfg.targetKnown = [&table] (std::uint16_t ta) { return table.reachable (ta); };
 
     DoIpTcpServer srv (cfg);
+    // M35：签名密钥在开 server 之前就装进去（账是退出时才落盘，但"签不签"一开始就定了）。
+    if (haveDenySignKey) srv.setDenySignKey (denySignKey);
     if (!srv.open (err))
     {
         std::fprintf (stderr, "TCP 侧起不来：%s\n", err.c_str ());
@@ -407,8 +425,15 @@ int main (int argc, char **argv)
     // M33：越权账。它记的是"谁在试探什么、挡了多少次"——只有 stdout 的时候，进程一停就没了。
     //   **这是本次运行的账**：进程单调秒重启归零，两份账的时间不可比，所以要留历史就每次另存。
     if (!denyLedgerPath.empty ())
+    {
         std::printf ("越权账：写到 %s（只记被网关挡回的；同一组聚合计数；退出时落盘，只代表本次运行）\n",
                      denyLedgerPath.c_str ());
+        // M35：签名这件事在启动横幅里就得说一句 —— 不然"账到底防不防改"要事后猜。
+        if (haveDenySignKey)
+            std::printf ("  账会签名（DOIPDENY 2：SUM 防半截 + SIG 防重算；验账用 doip-deny --key 同一把）\n");
+        else
+            std::printf ("  账不签名（DOIPDENY 1：SUM 只能防半截文件；加 --deny-sign-key 才带 SIG）\n");
+    }
     // M29：位子账说清楚 —— 账是"谁在什么时候占着哪个位子"，对账工具靠它把 ECU 的位子还原成 SA。
     if (!slotLedgerPath.empty ())
         std::printf ("位子账：写到 %s（退出时落盘；doip-audit 拿它和 ECU 的流水对账）\n",
@@ -571,7 +596,8 @@ int main (int argc, char **argv)
         }
         std::string why;
         if (srv.saveDenyLedger (denyLedgerPath, why))
-            std::printf ("越权账已写入 %s（供 doip-deny 统计）\n", denyLedgerPath.c_str ());
+            std::printf ("越权账已写入 %s（%s；供 doip-deny 统计）\n", denyLedgerPath.c_str (),
+                         srv.hasDenySignKey () ? "DOIPDENY 2 已签名" : "DOIPDENY 1 无签名");
         else
             std::printf ("越权账写失败：%s\n", why.c_str ());
     }

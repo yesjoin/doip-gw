@@ -174,9 +174,18 @@ public:
     std::size_t respDidDenied () const { return respDidDenied_; }   // M32：响应方向被 DID 挡掉的
     // M33：越权账。账只在主 poll 线程里写（与 M29 的位子账同一个理由），退出时才被读。
     const deny::DenyLedger &denyLedger () const { return denyLedger_; }
+    // M35：给了签名密钥就写 DOIPDENY 2（带 SIG），没给就写 v1（只用 SUM）。
+    //   不在这里默认签：签名需要"密钥归属"，网关不该自己编一把密钥塞进账里。
+    void setDenySignKey (const auth::Secret &k)
+    {
+        denySignKey_      = k;
+        haveDenySignKey_  = true;
+    }
+    bool hasDenySignKey () const { return haveDenySignKey_; }
     bool saveDenyLedger (const std::string &path, std::string &why) const
     {
-        return denyLedger_.save (path, why);
+        return haveDenySignKey_ ? denyLedger_.saveSigned (path, denySignKey_, why)
+                                : denyLedger_.save (path, why);
     }
     std::size_t opDenied () const { return opDenied_; }
     std::size_t opDeniedRead () const { return opDeniedRead_; }
@@ -261,6 +270,8 @@ private:
     std::size_t     didDenied_      = 0;   // M31：因为 DID 级别不够而被挡的条数
     std::size_t     respDidDenied_  = 0;   // M32：响应方向因为 DID 级别不够而被挡的条数
     deny::DenyLedger denyLedger_;         // M33：越权账（聚合，最多 32 条）
+    auth::Secret    denySignKey_{};       // M35：账的签名密钥（不给就写 v1）
+    bool            haveDenySignKey_ = false;
     std::size_t     opDenied_       = 0;
     std::size_t     opDeniedRead_   = 0;
     std::size_t     opDeniedWrite_  = 0;

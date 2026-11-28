@@ -122,11 +122,11 @@ int main ()
         // 截断（去掉最后一行）
         std::string cut = t.substr (0, t.find_last_of ('\n', t.size () - 2) + 1);
         CHECK (!deny::DenyLedger::parse (cut, tmp, why), "C9 半截文件判坏（最后一行不是 SUM）");
-        // 版本号 2
-        std::string v2 = t;
-        v2[9] = '2';
-        CHECK (!deny::DenyLedger::parse (v2, tmp, why) && why.find ("版本行不对") != std::string::npos,
-               "C10 版本 2 判坏");
+        // 版本号 3（M35：2 已经是合法的签名版了，认不出的从 3 起）
+        std::string v3 = t;
+        v3[9] = '3';
+        CHECK (!deny::DenyLedger::parse (v3, tmp, why) && why.find ("版本行不对") != std::string::npos,
+               "C10 版本 3 判坏（2 现在是合法的签名版）");
         // 行短一位（先重算校验和，证明坏在形状而不是被 SUM 顺手挡住）
         {
             std::string shortLine = "D 0E00 2E 0000 2 1 0 0000002 00000064 0000006B\n";   // 46 字符

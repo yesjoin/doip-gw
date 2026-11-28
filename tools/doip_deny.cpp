@@ -40,18 +40,32 @@ using namespace doip;
 static void usage (const char *me)
 {
     std::fprintf (stderr,
-                  "用法：%s --ledger <网关的越权账文件> [--top N]\n"
-                  "      %s --merge <账1> <账2> ... [--top N]\n"
+                  "用法：%s --ledger <网关的越权账文件> [--key <64hex>] [--top N]\n"
+                  "      %s --merge <账1> <账2> ... [--key <64hex>] [--top N]\n"
                   "      --ledger：单份账（一次运行）\n"
                   "      --merge ：多份账合并（只看计数分布，时间秒不可跨运行比）\n"
+                  "      --key   ：账的签名密钥（64 位十六进制）。给了就验：\n"
+                  "                DOIPDENY 2 验不过 = 坏账（退 1）；不给 = v2 读得通但只是「未验证」\n"
                   "      --top   ：明细里最多列前 N 条（按次数降序），默认全部\n",
                   me, me);
+}
+
+// 签名这一行要说清三态，别让人把"没验"当成"验过了"。
+static void printSigLine (const deny::DenyLedger &L)
+{
+    if (!L.hasSig ())
+        std::printf ("签名：无（v1 账 —— SUM 只能证明文件没坏，证明不了没人改过）\n");
+    else if (L.sigVerified ())
+        std::printf ("签名：通过（DOIPDENY 2，HMAC-SHA256 前 16 字节对得上：账没被改过）\n");
+    else
+        std::printf ("签名：有，但没验（未验证 —— 加 --key 才能判；现在读得通，但「没被改过」这条悬着）\n");
 }
 
 // 单份账的正文（M33）。
 static int printOne (const std::string &path, deny::DenyLedger &L, long top)
 {
     std::printf ("越权账：%s\n", path.c_str ());
+    printSigLine (L);
     if (L.size () == 0)
     {
         std::printf ("  本次运行没有挡回任何请求（这是结论，不是文件坏了）\n");
@@ -145,13 +159,13 @@ static int printOne (const std::string &path, deny::DenyLedger &L, long top)
     return 0;
 }
 
-// 多份合并的正文（M34）。
-static int printMerge (const std::vector<std::string> &paths, long top)
+// 多份合并的正文（M34；M35 加可选验签）。
+static int printMerge (const std::vector<std::string> &paths, long top, const auth::Secret *key)
 {
     deny::MergedLedger M;
     std::vector<std::size_t> bad;
     std::string why;
-    if (!deny::MergedLedger::loadAll (paths, M, bad, why))
+    if (!deny::MergedLedger::loadAll (paths, M, bad, why, key))
     {
         // 一份坏就不合并：半份总账比没有账更危险（会让人以为"就这些"）。
         std::fprintf (stderr, "越权账合并失败：%s\n", why.c_str ());
@@ -161,6 +175,15 @@ static int printMerge (const std::vector<std::string> &paths, long top)
     }
 
     std::printf ("越权账合并：%zu 份\n", M.sources ());
+    // M35：签名的三种情况分开报（全无签名 / 全验过 / 有没验的）。
+    if (M.sigSources () == 0)
+        std::printf ("签名：这 %zu 份都是 v1（没有签名，SUM 只能防半截）\n", M.sources ());
+    else if (M.sigVerifiedSources () == M.sigSources ())
+        std::printf ("签名：%zu/%zu 份带签名且全部验过（改一行就签不回去）\n", M.sigSources (),
+                     M.sources ());
+    else
+        std::printf ("签名：%zu/%zu 份带签名，其中 %zu 份没验（没给 --key；不是坏账，也不是可信）\n",
+                     M.sigSources (), M.sources (), M.sigSources () - M.sigVerifiedSources ());
     if (M.size () == 0)
     {
         std::printf ("  这 %zu 份账里都没有挡回记录（这是结论，不是文件坏了）\n", M.sources ());
@@ -266,12 +289,24 @@ int main (int argc, char **argv)
     std::string              path;
     std::vector<std::string> mergePaths;
     long                     top = -1;
+    auth::Secret             key{};
+    bool                     haveKey = false;
 
     for (int i = 1; i < argc; ++i)
     {
         const std::string a = argv[i];
         if (a == "--ledger" && i + 1 < argc)
             path = argv[++i];
+        else if (a == "--key" && i + 1 < argc)
+        {
+            if (!auth::parseSecret (argv[i + 1], key))
+            {
+                std::fprintf (stderr, "--key 要 64 位十六进制（32 字节），读到「%s」\n", argv[i + 1]);
+                return 2;
+            }
+            haveKey = true;
+            ++i;
+        }
         else if (a == "--merge")
         {
             // --merge 后面到下一个 -- 开关之间全是路径（文件名以 - 开头极少，不处理）。
@@ -302,14 +337,17 @@ int main (int argc, char **argv)
         return 2;
     }
 
-    if (!mergePaths.empty ()) return printMerge (mergePaths, top);
+    const auth::Secret *k = haveKey ? &key : nullptr;
+    if (!mergePaths.empty ()) return printMerge (mergePaths, top, k);
 
     deny::DenyLedger L;
     std::string why;
-    if (!deny::DenyLedger::load (path, L, why))
+    if (!deny::DenyLedger::load (path, L, why, k))
     {
         // 坏账不猜：宁可让人去查文件，也不要拿一份"差不多"的账去追责。
         std::fprintf (stderr, "越权账读不出来：%s\n", why.c_str ());
+        if (haveKey)
+            std::fprintf (stderr, "  （已经用 --key 验过：要么账被改过，要么不是这把密钥签的）\n");
         return 1;
     }
     return printOne (path, L, top);
