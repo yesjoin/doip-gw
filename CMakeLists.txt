@@ -181,6 +181,10 @@ target_include_directories(denystream-selftest PRIVATE include)
 add_executable(denyenvelope-selftest tests/denyenvelope_selftest.cpp)
 target_include_directories(denyenvelope-selftest PRIVATE include)
 
+# M40：巡检结论（四态 + 退出码，纯逻辑）
+add_executable(auditreport-selftest tests/auditreport_selftest.cpp)
+target_include_directories(auditreport-selftest PRIVATE include)
+
 # ---- 工具 ----
 add_executable(doip-dump tools/doip_dump.cpp)
 target_link_libraries(doip-dump PRIVATE doip-codec)
@@ -192,6 +196,10 @@ target_include_directories(doip-audit PRIVATE include)
 # M33：越权账查询工具（读一份 DOIPDENY，回答"谁在试探什么、多少次"）
 add_executable(doip-deny tools/doip_deny.cpp)
 target_include_directories(doip-deny PRIVATE include)
+
+# M40：一次巡检、一个结论（把越权账 / 流式账 / 信封按层摆好再汇总）
+add_executable(doip-checkup tools/doip_checkup.cpp)
+target_include_directories(doip-checkup PRIVATE include)
 
 add_executable(doip-discover tools/doip_discover.cpp)
 target_link_libraries(doip-discover PRIVATE doip-discovery Threads::Threads)
@@ -247,4 +255,5 @@ add_test(NAME doip-denymerge  COMMAND denymerge-selftest)
 add_test(NAME doip-denysig    COMMAND denysig-selftest)
 add_test(NAME doip-denystream  COMMAND denystream-selftest)
 add_test(NAME doip-denyenvelope COMMAND denyenvelope-selftest)
-set_tests_properties(doip-codec doip-discovery doip-routing doip-diagnostic doip-isotp doip-route doip-pool doip-collector doip-stream doip-registry doip-entity doip-flash doip-session doip-reset doip-integrity doip-precheck doip-policy doip-keyring doip-keyringstore doip-keyringstamp doip-keyringlog doip-activationauth doip-sourceslot doip-slotledger doip-oppermission doip-didpolicy doip-denyledger doip-denymerge doip-denysig doip-denystream doip-denyenvelope PROPERTIES LABELS unit)
+add_test(NAME doip-auditreport COMMAND auditreport-selftest)
+set_tests_properties(doip-codec doip-discovery doip-routing doip-diagnostic doip-isotp doip-route doip-pool doip-collector doip-stream doip-registry doip-entity doip-flash doip-session doip-reset doip-integrity doip-precheck doip-policy doip-keyring doip-keyringstore doip-keyringstamp doip-keyringlog doip-activationauth doip-sourceslot doip-slotledger doip-oppermission doip-didpolicy doip-denyledger doip-denymerge doip-denysig doip-denystream doip-denyenvelope doip-auditreport PROPERTIES LABELS unit)
