@@ -39,6 +39,8 @@
 //   全文摘要对不上                → 账里有字节被改（每行 MAC 之外的第二道）
 //   没有信封                      → 只能报「无旁证」，不是坏账（kill -9 / 掉电都长这样）
 // ============================================================================
+#include <string>
+#include <vector>
 #include "DenyStream.h"      // kLineS / kLineH / kLineZ / dec6 / hex8
 #include "DenyLedger.h"      // parseDec
 #include "Sha256.h"
@@ -299,6 +301,74 @@ inline EnvelopeVerdict envelopeCheck (const Envelope &e, const std::string &stre
         return v;
     }
     return v;
+}
+
+// ============================================================================
+// M39：多处锚
+//
+//   一个锚的敌人是"连锚一起改"。两个锚的敌人就变成"必须同时改两处、还得改得一致"——
+//   成本从一个文件变成两个文件 + 一次一致性协调。
+//
+//   但多锚真正的价值不在"更难改"，而在**不一致本身就是证据**：
+//   两处信封不同，说明这份账至少有一段时间，某处被单独写过。
+//   这跟"两处都对不上"性质完全不同：
+//     - 两处都对不上账 → 账被人改了
+//     - 一处对上、一处对不上 → **有人在账和其中一处之间做了手脚**（最可疑）
+//     - 两处都对上账 → 至少这两个锚是同一个故事（仍然能被"两个都改"打败，但那要两次写入）
+// ============================================================================
+struct ManyVerdict
+{
+    enum Status
+    {
+        Agree    = 0,   // 全部锚都与账一致
+        Disagree = 1,   // 全都不一致（账被改了）
+        Partial  = 2,   // 有的对、有的不对 —— 锚之间不一致，最可疑
+        None     = 3    // 一个锚都没给
+    };
+    Status      status  = None;
+    std::string why;
+    std::size_t matched = 0;
+    std::size_t total   = 0;
+    std::string firstBad;   // Partial 时，第一个不符的那处说了什么
+};
+
+inline ManyVerdict envelopeCheckMany (const std::vector<Envelope> &envs,
+                                     const std::string           &streamText)
+{
+    ManyVerdict mv;
+    mv.total = envs.size ();
+    if (envs.empty ())
+    {
+        mv.status = ManyVerdict::None;
+        mv.why    = "一个锚都没给";
+        return mv;
+    }
+    for (const Envelope &e : envs)
+    {
+        const EnvelopeVerdict v = envelopeCheck (e, streamText);
+        if (v.status == EnvelopeVerdict::Match)
+            ++mv.matched;
+        else if (mv.firstBad.empty ())
+            mv.firstBad = v.why;
+    }
+    if (mv.matched == mv.total)
+    {
+        mv.status = ManyVerdict::Agree;
+        mv.why    = std::to_string (mv.matched) + " 处锚都与账一致";
+    }
+    else if (mv.matched == 0)
+    {
+        mv.status = ManyVerdict::Disagree;
+        mv.why    = "每一处锚都对不上账：" + mv.firstBad;
+    }
+    else
+    {
+        mv.status = ManyVerdict::Partial;
+        mv.why    = std::to_string (mv.matched) + " 处对得上、" +
+                    std::to_string (mv.total - mv.matched) + " 处对不上 —— " +
+                    "锚之间自己不一致，说明账或某一处锚被单独动过（" + mv.firstBad + "）";
+    }
+    return mv;
 }
 
 }   // namespace deny

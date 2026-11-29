@@ -111,11 +111,15 @@ struct TcpServerConfig
     //   收尾行 Z 在正常退出时写最后一行：它是"这份账完整"的唯一凭证。
     std::uint32_t     denyHeartbeatSec = 2;
 
-    // ---- M38：账的信封 ----
+    // ---- M38：账的信封 / M39：多处锚 ----
     //   非空才写：正常收尾（写完 Z）之后，把「总行数 / 末尾 MAC / 全文摘要」另存一份。
     //   两侧都被改才成立 —— 单改账文件或单改信封，另一处立刻露。
     //   必须配 --deny-stream 与 --deny-sign-key（信封是给流式账做旁证的）。
-    std::string       denyEnvelopePath;
+    //
+    //   M39：给多处，就是**同一份信封写多份**（内容逐字节相同，各自独立落盘）。
+    //   一个锚的敌人是「连锚一起改」；两个锚的敌人是「必须同时改两处、还得改得一致」。
+    //   两处不一致本身就是证据 —— 说明这份账有一段历史被别人写过。
+    std::vector<std::string> denyEnvelopePaths;
 
     // M6：谁能当诊断目标。为空 = 只认 entityAddress 自己（M3 语义）。
     std::function<bool (std::uint16_t)> targetKnown;
@@ -207,9 +211,9 @@ public:
     // M36：流式账是**边写边落**的，退出时不用再存，只需要报"写了多少条 / 失败几次"。
     const deny::DenyStream &denyStream () const { return denyStream_; }
     // M38：信封写没写、为什么没写（退账摘要要用它说清楚）。
-    bool envelopeWritten () const { return envelopeWritten_; }
-    bool envelopeFailed () const { return envelopeFailed_; }
-    const std::string &envelopeError () const { return envelopeError_; }
+    // M39：改成"写成了几处 / 失败原因列表"——多锚时每一次失败都要单独说，不能合并成一句。
+    std::size_t envelopeWrittenCount () const { return envelopeWritten_; }
+    const std::vector<std::string> &envelopeErrors () const { return envelopeErrors_; }
     std::size_t opDenied () const { return opDenied_; }
     std::size_t opDeniedRead () const { return opDeniedRead_; }
     std::size_t opDeniedWrite () const { return opDeniedWrite_; }
@@ -297,9 +301,8 @@ private:
     bool            haveDenySignKey_ = false;
     deny::DenyStream denyStream_;         // M36：流式账（一条挡回一行，边写边落）
     // M38：信封的落盘结果（写给退账摘要看，不参与业务逻辑）
-    bool            envelopeWritten_ = false;
-    bool            envelopeFailed_  = false;
-    std::string     envelopeError_;
+    std::size_t             envelopeWritten_ = 0;   // M39：写成了几处
+    std::vector<std::string> envelopeErrors_;       // M39：每处失败各一条原因
     std::size_t     opDenied_       = 0;
     std::size_t     opDeniedRead_   = 0;
     std::size_t     opDeniedWrite_  = 0;

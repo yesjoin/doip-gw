@@ -53,7 +53,9 @@ static void usage (const char *me)
                   "      --top   ：明细里最多列前 N 条（按次数降序），默认全部\n"
                   "      --heartbeat-interval：账里心跳行的周期（默认 2 秒）；只影响「间隔是否异常长」的判断\n"
                   "      --envelope：信封文件（只与 --stream 同用）。给了就核「账有没有被截过」：\n"
-                  "                行数 / 末尾 MAC / 全文摘要 三项逐一对；对不上退 1\n",
+                  "                行数 / 末尾 MAC / 全文摘要 三项逐一对；对不上退 1\n"
+                  "                **可以重复给**（多处锚）：一处对、另一处不对 = 「锚之间不一致」，\n"
+                  "                比全都不对更可疑 —— 说明账或某一处锚被单独动过\n",
                   me, me, me);
 }
 
@@ -296,7 +298,7 @@ static int printMerge (const std::vector<std::string> &paths, long top, const au
 //     ① "到第几秒为止是完整的"（心跳行 H 给的刻度）；
 //     ② "这份账是完整的，还是只是个片段"（收尾行 Z 给的凭证）。
 static int printStream (const std::string &path, long top, const auth::Secret *key,
-                        std::uint32_t hbInterval, const std::string &envelopePath)
+                        std::uint32_t hbInterval, const std::vector<std::string> &envelopePaths)
 {
     deny::StreamLedger S;
     std::string why;
@@ -329,16 +331,27 @@ static int printStream (const std::string &path, long top, const auth::Secret *k
     //   为什么它必须放在「收尾」之后：收尾回答「这份账自己说它完整吗」，
     //   信封回答「拿着另一处的记录去核，这张说法可不可信」。两问分开问，才不会被一句"完整"糊过去。
     //   判坏时退 1：信封对不上，说明账被截/被改，不能拿它做任何结论。
-    if (!envelopePath.empty ())
+    //
+    //   M39：可以给多处（--envelope 重复给）。多锚要回答的问题变了：
+    //   不是「有没有旁证」，而是「几处旁证、它们说的是不是同一个故事」。
+    //   一处对上、另一处对不上 —— 这比"全都不对"更可疑：说明有人在账与其中一处之间动过手。
+    if (!envelopePaths.empty ())
     {
-        deny::Envelope env;
-        std::string    ew;
-        if (!deny::envelopeLoad (envelopePath, env, ew, key))
+        std::vector<deny::Envelope> envs;
+        envs.reserve (envelopePaths.size ());
+        for (const std::string &ep : envelopePaths)
         {
-            std::fprintf (stderr, "信封读不出来：%s\n", ew.c_str ());
-            if (key != nullptr)
-                std::fprintf (stderr, "  （已经用 --key 验过：信封被改过，或者不是这把密钥签的）\n");
-            return 1;
+            deny::Envelope env;
+            std::string    ew;
+            if (!deny::envelopeLoad (ep, env, ew, key))
+            {
+                std::fprintf (stderr, "信封读不出来（%s）：%s\n", ep.c_str (), ew.c_str ());
+                if (key != nullptr)
+                    std::fprintf (stderr,
+                                  "  （已经用 --key 验过：信封被改过，或者不是这把密钥签的）\n");
+                return 1;
+            }
+            envs.push_back (env);
         }
         std::string text, rw;
         if (!deny::readWholeFile (path, text, rw))
@@ -346,17 +359,41 @@ static int printStream (const std::string &path, long top, const auth::Secret *k
             std::fprintf (stderr, "账读不回来：%s\n", rw.c_str ());
             return 1;
         }
-        const deny::EnvelopeVerdict v = deny::envelopeCheck (env, text);
-        if (v.status == deny::EnvelopeVerdict::Match)
-            std::printf ("信封：对上了（信封记 %u 行含头行 / 末尾 %s… / 摘要 %s…，账里逐项一致）\n",
-                         static_cast<unsigned> (env.total), env.tailMac.substr (0, 8).c_str (),
-                         env.digest.substr (0, 8).c_str ());
+
+        if (envs.size () == 1)
+        {
+            const deny::EnvelopeVerdict v = deny::envelopeCheck (envs[0], text);
+            if (v.status == deny::EnvelopeVerdict::Match)
+                std::printf ("信封：对上了（信封记 %u 行含头行 / 末尾 %s… / 摘要 %s…，账里逐项一致）\n",
+                             static_cast<unsigned> (envs[0].total),
+                             envs[0].tailMac.substr (0, 8).c_str (),
+                             envs[0].digest.substr (0, 8).c_str ());
+            else
+            {
+                std::printf ("信封：**对不上** —— %s\n", v.why.c_str ());
+                std::printf ("  这就是信封存在的理由：光看账自己，删掉 Z 只是「片段」；"
+                             "有了另一处的记录，才知道它原本有收尾、被谁拿走了。\n");
+                return 1;
+            }
+        }
         else
         {
-            std::printf ("信封：**对不上** —— %s\n", v.why.c_str ());
-            std::printf ("  这就是信封存在的理由：光看账自己，删掉 Z 只是「片段」；"
-                         "有了另一处的记录，才知道它原本有收尾、被谁拿走了。\n");
-            return 1;
+            const deny::ManyVerdict mv = deny::envelopeCheckMany (envs, text);
+            if (mv.status == deny::ManyVerdict::Agree)
+            {
+                std::printf ("信封：%s（%zu 处都对得上：记 %u 行含头行 / 末尾 %s… / 摘要 %s…）\n",
+                             mv.why.c_str (), mv.total,
+                             static_cast<unsigned> (envs[0].total),
+                             envs[0].tailMac.substr (0, 8).c_str (),
+                             envs[0].digest.substr (0, 8).c_str ());
+            }
+            else
+            {
+                std::printf ("信封：**多处锚不一致** —— %s\n", mv.why.c_str ());
+                std::printf ("  两处旁证一旦说法不同，问题就不在账本身，而在「谁在什么时候"
+                             "单独写过其中一处」。这比全都不对更值得查。\n");
+                return 1;
+            }
         }
     }
     else
@@ -488,7 +525,7 @@ int main (int argc, char **argv)
     std::string              path;
     std::vector<std::string> mergePaths;
     std::string              streamPath;
-    std::string              envelopePath;   // M38：信封（只与 --stream 一起用）
+    std::vector<std::string> envelopePaths;  // M38/M39：信封（可重复给 = 多处锚；只与 --stream 同用）
     long                     top = -1;
     std::uint32_t            hbInterval = 2;   // M37：账里心跳行的周期（默认 2 秒，与网关一致）
     auth::Secret             key{};
@@ -503,7 +540,7 @@ int main (int argc, char **argv)
             streamPath = argv[++i];
         // M38：信封。它不改变账的内容，只提供"另一处"的说法来核对。
         else if (a == "--envelope" && i + 1 < argc)
-            envelopePath = argv[++i];
+            envelopePaths.push_back (argv[++i]);
         else if (a == "--key" && i + 1 < argc)
         {
             if (!auth::parseSecret (argv[i + 1], key))
@@ -564,7 +601,7 @@ int main (int argc, char **argv)
     }
 
     const auth::Secret *k = haveKey ? &key : nullptr;
-    if (!streamPath.empty ()) return printStream (streamPath, top, k, hbInterval, envelopePath);
+    if (!streamPath.empty ()) return printStream (streamPath, top, k, hbInterval, envelopePaths);
     if (!mergePaths.empty ()) return printMerge (mergePaths, top, k);
 
     deny::DenyLedger L;

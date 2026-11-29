@@ -221,6 +221,87 @@ int main ()
         CHECK (!deny::envelopeParse (poke (line, 0, 7, 'A'), e3, w3), "E3 total 写成字母 → 判坏");
     }
 
+    // ---- F 多处锚（12 项，M39）----
+    {
+        // 造"另一个信封"：换一份账（少一条挡回）就得到一个不一样的 env
+        const std::string stream2 = makeStream (k1, 4);
+        deny::Envelope    env2;
+        std::string       w2;
+        CHECK (deny::envelopeFromText (stream2, 12, env2, w2), "F0 前置：第二份账造得出信封");
+
+        // F1：两处都是同一份 → 都说对得上
+        {
+            const deny::ManyVerdict mv = deny::envelopeCheckMany ({env, env}, stream);
+            CHECK (mv.status == deny::ManyVerdict::Agree && mv.matched == 2 && mv.total == 2,
+                   "F1 两处锚都与账一致 → Agree（2/2）");
+        }
+
+        // F2：一个锚都没给
+        {
+            const deny::ManyVerdict mv = deny::envelopeCheckMany ({}, stream);
+            CHECK (mv.status == deny::ManyVerdict::None && mv.total == 0,
+                   "F2 一个锚都没给 → None（不是坏账，是没旁证）");
+        }
+
+        // F3：三处同一份
+        {
+            const deny::ManyVerdict mv = deny::envelopeCheckMany ({env, env, env}, stream);
+            CHECK (mv.status == deny::ManyVerdict::Agree && mv.matched == 3,
+                   "F3 三处锚都与账一致 → Agree（3/3）");
+        }
+
+        // F4：两处对、一处不对（那份是另一条账的信封）—— 最可疑的情形
+        {
+            const deny::ManyVerdict mv = deny::envelopeCheckMany ({env, env2, env}, stream);
+            CHECK (mv.status == deny::ManyVerdict::Partial && mv.matched == 2 && mv.total == 3,
+                   "F4 两处对、一处不对 → Partial（2/3）");
+            CHECK (mv.why.find ("锚之间自己不一致") != std::string::npos,
+                   "F5 Partial 要说清「锚之间自己不一致」（不是账自己坏）");
+            CHECK (!mv.firstBad.empty (), "F6 Partial 带上第一处不符的具体原因");
+        }
+
+        // F7：全都不对（账被改过，两份信封都说不是它）
+        {
+            const deny::ManyVerdict mv = deny::envelopeCheckMany ({env2, env2}, stream);
+            CHECK (mv.status == deny::ManyVerdict::Disagree && mv.matched == 0,
+                   "F7 每一处都对不上 → Disagree（账被改了）");
+            CHECK (mv.why.find ("每一处锚都对不上账") != std::string::npos,
+                   "F8 Disagree 的措辞要和 Partial 分得开");
+        }
+
+        // F9：顺序无关 —— 好的放前面、坏的放后面，结论不能变
+        {
+            const deny::ManyVerdict a = deny::envelopeCheckMany ({env, env2}, stream);
+            const deny::ManyVerdict b = deny::envelopeCheckMany ({env2, env}, stream);
+            CHECK (a.status == b.status && a.matched == b.matched,
+                   "F9 锚的顺序不影响结论（1/2 两种排法一致）");
+        }
+
+        // F10：单个锚、对得上 → 退化成 M38 的 Agree
+        {
+            const deny::ManyVerdict mv = deny::envelopeCheckMany ({env}, stream);
+            CHECK (mv.status == deny::ManyVerdict::Agree && mv.total == 1,
+                   "F10 单个锚对得上 → Agree（1/1，M38 行为不变）");
+        }
+
+        // F11：空账 + 两份信封 → 都取不到末尾 → Disagree，而不是崩在空文本上
+        {
+            const deny::ManyVerdict mv = deny::envelopeCheckMany ({env, env}, "");
+            CHECK (mv.status == deny::ManyVerdict::Disagree && mv.matched == 0,
+                   "F11 空账 + 两处锚 → Disagree（不崩、不误判 Match）");
+        }
+
+        // F12：两处信封各不相同、账符合其中一份 —— 这就是「每处各写一次」的噪声，
+        //      M39 的写法（同一份 Envelope 写多份）就是为了不让它发生
+        {
+            deny::Envelope env3 = env;
+            env3.sec += 1;
+            const deny::ManyVerdict mv = deny::envelopeCheckMany ({env, env3}, stream);
+            CHECK (mv.status == deny::ManyVerdict::Agree,
+                   "F12 秒不同但三项一致 → 仍算 Agree（秒不进比对）");
+        }
+    }
+
     std::printf ("通过 %d 项，失败 %d 项\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;
 }

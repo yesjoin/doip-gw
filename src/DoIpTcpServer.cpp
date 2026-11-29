@@ -1072,12 +1072,16 @@ void DoIpTcpServer::runFor (std::chrono::milliseconds dur)
     //     先信封后 Z → 窗口里是「信封说有 N 行，账只有 N-1 行」→ 误报「账被截了」
     //   一次假警报之后，就没人再信这张表了。
     //   另外：信封只在这一趟真的收尾了（closed）才写 —— 没收尾的账没有"应有的样子"可言。
-    if (!cfg_.denyEnvelopePath.empty ())
+    //
+    //   M39：多锚写的是**同一份信封**（同一个 Envelope 值 → 同一串字节），只是写多个位置。
+    //   这一点很关键：如果每个位置各造一次信封，秒字段可能不同，两处天然不一致，
+    //   "两处对不上"就不再是证据了 —— 噪声会把信号淹掉。
+    if (!cfg_.denyEnvelopePaths.empty ())
     {
         if (!denyStream_.closed ())
         {
-            envelopeFailed_  = true;
-            envelopeError_   = "账没有正常收尾（没有 Z 行），不写信封 —— 没有收尾就没有「应有的样子」";
+            envelopeErrors_.push_back (
+                "账没有正常收尾（没有 Z 行），不写信封 —— 没有收尾就没有「应有的样子」");
         }
         else
         {
@@ -1085,15 +1089,20 @@ void DoIpTcpServer::runFor (std::chrono::milliseconds dur)
             std::string    ew;
             // 先读落盘文件造信封（信任"实际写成了什么"，不信任"我以为写了什么"），
             // 再落盘。两步都可能失败，失败原因都要能传到退账摘要里。
-            if (!deny::envelopeFromFile (cfg_.denyStreamPath, deny::nowSec (), env, ew) ||
-                !deny::envelopeWrite (cfg_.denyEnvelopePath, env, denySignKey_, ew))
+            if (!deny::envelopeFromFile (cfg_.denyStreamPath, deny::nowSec (), env, ew))
             {
-                envelopeFailed_ = true;
-                envelopeError_  = ew;
+                envelopeErrors_.push_back (ew);
             }
             else
             {
-                envelopeWritten_ = true;
+                for (const std::string &p : cfg_.denyEnvelopePaths)
+                {
+                    std::string w;
+                    if (deny::envelopeWrite (p, env, denySignKey_, w))
+                        ++envelopeWritten_;
+                    else
+                        envelopeErrors_.push_back (w);
+                }
             }
         }
     }

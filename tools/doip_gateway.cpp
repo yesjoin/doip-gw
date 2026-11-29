@@ -124,7 +124,7 @@ int main (int argc, char **argv)
     // M37：心跳间隔（秒）。0 = 不写心跳行（对照腿用）。
     std::uint32_t denyHeartbeatSec = 2;
     // M38：信封路径。写了它才会在正常收尾后另存一份「总行数 / 末尾 MAC / 全文摘要」。
-    std::string  denyEnvelopePath;
+    std::vector<std::string> denyEnvelopePaths;   // M38/M39：信封，可重复给 = 多处锚
     // M30：诊断防火墙。enforceOps 默认关 —— 关着的时候网关不会多看一眼请求内容。
     bool              enforceOps = false;
     ops::PermissionTable opTable;
@@ -163,7 +163,7 @@ int main (int argc, char **argv)
         }
         else if (a == "--deny-stream" && i + 1 < argc) denyStreamPath = argv[++i];   // M36：流式账
         // M38：信封（把「账应该长什么样」另存一处）
-        else if (a == "--deny-envelope" && i + 1 < argc) denyEnvelopePath = argv[++i];
+        else if (a == "--deny-envelope" && i + 1 < argc) denyEnvelopePaths.push_back (argv[++i]);
         // M37：心跳间隔。0 = 关闭心跳（只留挡回行与收尾行，做对照用）。
         //   上限 3600 秒：再大就等于关掉了，不如直接写 0。
         else if (a == "--deny-heartbeat" && i + 1 < argc)
@@ -300,6 +300,8 @@ int main (int argc, char **argv)
                           "          [--did-guard] [--did DID:open|guarded|secret]... [--did-default open|guarded|secret]\n"
                           "          [--did-guard-resp]\n"
                           "          [--deny-ledger 路径]\n"
+                          "          [--deny-stream 路径] [--deny-heartbeat N] [--deny-sign-key 64位十六进制]\n"
+                          "          [--deny-envelope 路径]...（可重复给 = 同一份信封写多处锚）\n"
                           "      例：%s --route 0002:7E0:7E8:ECU_A --route 0003:7A0:7A8:ECU_B\n"
                           "          --func 0xE400:0x7DF:ALL\n",
                           argv[0], argv[0]);
@@ -391,19 +393,19 @@ int main (int argc, char **argv)
     cfg.denyHeartbeatSec = denyHeartbeatSec;   // M37
     // M38：信封是给流式账做旁证的，脱离流式账没有意义（它描述的是"这份账应该长什么样"）。
     //   两条硬约束也在参数阶段就说清，不等到退出时才报。
-    if (!denyEnvelopePath.empty () && denyStreamPath.empty ())
+    if (!denyEnvelopePaths.empty () && denyStreamPath.empty ())
     {
         std::fprintf (stderr, "--deny-envelope 必须配 --deny-stream"
                               "（信封描述的是「那份账应该长什么样」，没有账就没有信封）\n");
         return 2;
     }
-    if (!denyEnvelopePath.empty () && !haveDenySignKey)
+    if (!denyEnvelopePaths.empty () && !haveDenySignKey)
     {
         std::fprintf (stderr, "--deny-envelope 必须配 --deny-sign-key"
                               "（信封不签名，就等于把「应有的样子」写在便利贴上）\n");
         return 2;
     }
-    cfg.denyEnvelopePath = denyEnvelopePath;
+    cfg.denyEnvelopePaths = denyEnvelopePaths;
 
     // 谁能当诊断目标 = 物理表里有谁 + 功能表里有谁。都不在的 TA 一律 0x8003 0x03。
     cfg.targetKnown = [&table] (std::uint16_t ta) { return table.reachable (ta); };
@@ -498,11 +500,22 @@ int main (int argc, char **argv)
             std::printf ("  心跳：每 %u 秒一行 H（没有挡回也写 —— 账有时间刻度，才能说「到第几秒是完整的」）\n",
                          static_cast<unsigned> (cfg.denyHeartbeatSec));
         std::printf ("  收尾：正常退出时写 Z 行（最后一行，带总行数；没有 Z 的账只能当片段读）\n");
-        // M38：信封。要说清它解决的是"Z 被删"这个 M37 留下的口子。
-        if (!cfg.denyEnvelopePath.empty ())
-            std::printf ("  信封：写 %s（一行记着「应有几行 / 末尾是谁 / 全文摘要」，自带 MAC；"
-                         "账或信封只改一处都会露）\n",
-                         cfg.denyEnvelopePath.c_str ());
+        // M38/M39：信封。要说清它解决的是"Z 被删"这个 M37 留下的口子；
+        //   给多处时同一份信封写多份 —— 一处对上、另一处对不上，这件事本身就是证据。
+        if (!cfg.denyEnvelopePaths.empty ())
+        {
+            if (cfg.denyEnvelopePaths.size () == 1)
+                std::printf ("  信封：写 %s（一行记着「应有几行 / 末尾是谁 / 全文摘要」，自带 MAC；"
+                             "账或信封只改一处都会露）\n",
+                             cfg.denyEnvelopePaths.front ().c_str ());
+            else
+            {
+                std::printf ("  信封：同一份写 %zu 处：\n", cfg.denyEnvelopePaths.size ());
+                for (const std::string &p : cfg.denyEnvelopePaths)
+                    std::printf ("      - %s\n", p.c_str ());
+                std::printf ("      （一处改、另一处没改 → 两处自己不一致，这比「都对不上」更可疑）\n");
+            }
+        }
     }
     // M29：位子账说清楚 —— 账是"谁在什么时候占着哪个位子"，对账工具靠它把 ECU 的位子还原成 SA。
     if (!slotLedgerPath.empty ())
@@ -687,16 +700,23 @@ int main (int argc, char **argv)
         if (ds.writeFailures () > 0)
             std::printf ("  ★ 写失败 %zu 次：挡回照旧生效，但这几次没进账 —— 账是残的，别当全的用\n",
                          ds.writeFailures ());
-        // M38：信封的落盘结果。三种状态都要说：写了 / 没写且有原因 / 根本不归它管。
-        if (!cfg.denyEnvelopePath.empty ())
+        // M38/M39：信封的落盘结果。三种状态都要说：写了（几处）/ 每一处为什么没写成 / 根本不归它管。
+        if (!cfg.denyEnvelopePaths.empty ())
         {
-            if (srv.envelopeWritten ())
-                std::printf ("信封：已写 %s（这份账从此能被「另一处」证明，删掉 Z 也藏不住）\n",
-                             cfg.denyEnvelopePath.c_str ());
-            else if (srv.envelopeFailed ())
-                std::printf ("  ★ 信封没写成：%s\n", srv.envelopeError ().c_str ());
+            const std::size_t wrote  = srv.envelopeWrittenCount ();
+            const std::size_t wanted = cfg.denyEnvelopePaths.size ();
+            if (wrote == wanted)
+                std::printf ("信封：已写 %zu 处（%s）—— 这份账从此能被「另一处」证明，删掉 Z 也藏不住；"
+                             "改一处忘另一处同样藏不住\n",
+                             wrote, cfg.denyEnvelopePaths.front ().c_str ());
             else
-                std::printf ("  ★ 信封没写：这一趟没有正常收尾（见上一条），没有「应有的样子」可言\n");
+            {
+                std::printf ("  ★ 信封只写成 %zu/%zu 处：\n", wrote, wanted);
+                for (const std::string &e : srv.envelopeErrors ())
+                    std::printf ("      - %s\n", e.c_str ());
+                if (srv.envelopeErrors ().empty ())
+                    std::printf ("      - 这一趟没有正常收尾（见上一条），没有「应有的样子」可言\n");
+            }
         }
     }
     // M28：位子账。**没还的**才叫问题 —— 这里报的是"此刻还占着几个"，
