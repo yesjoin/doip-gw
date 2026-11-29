@@ -121,6 +121,8 @@ int main (int argc, char **argv)
     bool         haveDenySignKey = false;
     // M36：流式账落盘路径（一条挡回一行，边写边落）。必须配 --deny-sign-key。
     std::string  denyStreamPath;
+    // M37：心跳间隔（秒）。0 = 不写心跳行（对照腿用）。
+    std::uint32_t denyHeartbeatSec = 2;
     // M30：诊断防火墙。enforceOps 默认关 —— 关着的时候网关不会多看一眼请求内容。
     bool              enforceOps = false;
     ops::PermissionTable opTable;
@@ -158,6 +160,22 @@ int main (int argc, char **argv)
             haveDenySignKey = true;
         }
         else if (a == "--deny-stream" && i + 1 < argc) denyStreamPath = argv[++i];   // M36：流式账
+        // M37：心跳间隔。0 = 关闭心跳（只留挡回行与收尾行，做对照用）。
+        //   上限 3600 秒：再大就等于关掉了，不如直接写 0。
+        else if (a == "--deny-heartbeat" && i + 1 < argc)
+        {
+            const std::string v = argv[++i];
+            bool ok = !v.empty () && v.size () <= 5;
+            for (char c : v) if (c < '0' || c > '9') ok = false;
+            const long n = ok ? std::strtol (v.c_str (), nullptr, 10) : -1;
+            if (!ok || n < 0 || n > 3600)
+            {
+                std::fprintf (stderr, "--deny-heartbeat 要 0..3600 的秒数（0 = 关掉心跳），收到 %s\n",
+                              v.c_str ());
+                return 2;
+            }
+            denyHeartbeatSec = static_cast<std::uint32_t> (n);
+        }
         // M30：诊断防火墙的三条参数。档位名只认 read / write / flash，
         //   拼错的档名直接退出 —— 权限这种东西，"猜一个差不多的"等于没设。
         else if (a == "--enforce-ops") enforceOps = true;
@@ -366,6 +384,7 @@ int main (int argc, char **argv)
         return 2;
     }
     cfg.denyStreamPath = denyStreamPath;
+    cfg.denyHeartbeatSec = denyHeartbeatSec;   // M37
 
     // 谁能当诊断目标 = 物理表里有谁 + 功能表里有谁。都不在的 TA 一律 0x8003 0x03。
     cfg.targetKnown = [&table] (std::uint16_t ta) { return table.reachable (ta); };
@@ -453,6 +472,13 @@ int main (int argc, char **argv)
                      cfg.denyStreamPath.c_str ());
         std::printf ("  每行自带 MAC（DOIPSTREAM 1 + 序号 1,2,3…；删行会留空档）；"
                      "不聚合、不套 32 组上限\n");
+        // M37：心跳与收尾。这两样是"证明尾部没被砍"的唯一手段，必须在横幅上说清。
+        if (cfg.denyHeartbeatSec == 0)
+            std::printf ("  心跳：关（不写 H 行；账只剩「挡回行 + 收尾行」，尾部截断只能看有没有 Z）\n");
+        else
+            std::printf ("  心跳：每 %u 秒一行 H（没有挡回也写 —— 账有时间刻度，才能说「到第几秒是完整的」）\n",
+                         static_cast<unsigned> (cfg.denyHeartbeatSec));
+        std::printf ("  收尾：正常退出时写 Z 行（最后一行，带总行数；没有 Z 的账只能当片段读）\n");
     }
     // M29：位子账说清楚 —— 账是"谁在什么时候占着哪个位子"，对账工具靠它把 ECU 的位子还原成 SA。
     if (!slotLedgerPath.empty ())
@@ -626,7 +652,14 @@ int main (int argc, char **argv)
     if (!cfg.denyStreamPath.empty ())
     {
         const deny::DenyStream &ds = srv.denyStream ();
-        std::printf ("流式账：已写到第 %zu 条（%s）\n", ds.written (), cfg.denyStreamPath.c_str ());
+        // M37：行数（含 H/Z）、挡回条数、心跳条数分开报 —— 混在一起就没人能核对。
+        std::printf ("流式账：%zu 行（挡回 %zu 条 + 心跳 %zu 条%s），写到 %s\n", ds.written (),
+                     ds.written () - ds.heartbeats () - (ds.closed () ? 1 : 0), ds.heartbeats (),
+                     ds.closed () ? " + 收尾 1 条" : "；没收尾行", cfg.denyStreamPath.c_str ());
+        if (ds.closed ())
+            std::printf ("  已写收尾行：这份账是完整的（有头、有序号、有总和）\n");
+        else
+            std::printf ("  ★ 没有收尾行：这份账只能当「截至某秒的片段」读（被 kill / 掉电 / 收尾写失败）\n");
         if (ds.writeFailures () > 0)
             std::printf ("  ★ 写失败 %zu 次：挡回照旧生效，但这几次没进账 —— 账是残的，别当全的用\n",
                          ds.writeFailures ());

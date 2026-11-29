@@ -43,13 +43,14 @@ static void usage (const char *me)
     std::fprintf (stderr,
                   "用法：%s --ledger <网关的越权账文件> [--key <64hex>] [--top N]\n"
                   "      %s --merge <账1> <账2> ... [--key <64hex>] [--top N]\n"
-                  "      %s --stream <网关的流式账文件> [--key <64hex>] [--top N]\n"
+                  "      %s --stream <网关的流式账文件> [--key <64hex>] [--top N] [--heartbeat-interval N]\n"
                   "      --ledger：单份聚合账（一次运行，带秒区间）\n"
                   "      --merge ：多份聚合账合并（只看计数分布，时间秒不可跨运行比）\n"
-                  "      --stream：流式账（一条挡回一行，逐行带 MAC；能验「有没有缺行」）\n"
+                  "      --stream：流式账（一条一行，逐行带 MAC；验缺行、验收尾、看心跳刻度）\n"
                   "      --key   ：签名密钥（64 位十六进制）。给了就验：\n"
                   "                聚合账验 SIG（M35）、流式账验每行 MAC（M36）\n"
-                  "      --top   ：明细里最多列前 N 条（按次数降序），默认全部\n",
+                  "      --top   ：明细里最多列前 N 条（按次数降序），默认全部\n"
+                  "      --heartbeat-interval：账里心跳行的周期（默认 2 秒）；只影响「间隔是否异常长」的判断\n",
                   me, me, me);
 }
 
@@ -287,8 +288,12 @@ static int printMerge (const std::vector<std::string> &paths, long top, const au
     return 0;
 }
 
-// 流式账的正文（M36）。与聚合账的区别一句话：**一条一行，不聚合、不丢、每行自带秒**。
-static int printStream (const std::string &path, long top, const auth::Secret *key)
+// 流式账的正文（M36 / M37）。与聚合账的区别一句话：**一条一行，不聚合、不丢、每行自带秒**。
+//   M37 之后这份账能回答两个新问题：
+//     ① "到第几秒为止是完整的"（心跳行 H 给的刻度）；
+//     ② "这份账是完整的，还是只是个片段"（收尾行 Z 给的凭证）。
+static int printStream (const std::string &path, long top, const auth::Secret *key,
+                        std::uint32_t hbInterval)
 {
     deny::StreamLedger S;
     std::string why;
@@ -301,18 +306,55 @@ static int printStream (const std::string &path, long top, const auth::Secret *k
     }
 
     std::printf ("流式账：%s\n", path.c_str ());
-    if (S.size () == 0)
+    const std::size_t sRows = S.size ();
+    const std::size_t zRows = S.closed () ? 1 : 0;
+    std::printf ("完整性：共 %zu 行（挡回 %zu + 心跳 %zu%s），序号 1–%zu 连续（没有缺行，也没有重排）\n",
+                 S.totalLines (), sRows, S.heartbeats (), zRows ? " + 收尾 1" : "",
+                 S.totalLines ());
+
+    // ★ 收尾：这份账"完整"的唯一凭证。
+    //   没有 Z ≠ 坏账，只是只能当片段 —— 区别必须在输出里说死，否则现场会当成全的用。
+    if (S.closed ())
+        std::printf ("收尾：正常（最后一行是 Z，说一共 %zu 行，与实际相符 —— 这份账是完整的）\n",
+                     S.totalLines ());
+    else
+        std::printf ("收尾：未正常收尾（没有 Z 行）—— 这份账只能当「到第 %u 秒的片段」"
+                     "（被 kill / 掉电 / 收尾写失败，都长这样）\n",
+                     static_cast<unsigned> (S.lastSec ()));
+
+    // ★ 心跳：时间刻度。没有它，"第 30 秒到第 200 秒什么都没发生"和"这几秒进程根本没在跑"分不开。
+    const std::size_t beats = S.heartbeats ();
+    if (beats == 0)
     {
-        std::printf ("完整性：头行在，但一条挡回都没有（这是结论，不是文件坏了）\n");
-        return 0;
+        if (hbInterval == 0)
+            std::printf ("心跳：关（这一趟没写 H 行；时间连续性无从判断，只能靠 Z 看收没收尾）\n");
+        else
+            std::printf ("心跳：0 条（一趟短于 %u 秒，还没到第一次心跳 —— 时间连续性看不出问题）\n",
+                         static_cast<unsigned> (hbInterval));
+    }
+    else
+    {
+        std::printf ("心跳：%zu 条（每 %u 秒一行，本次跑到第 %u 秒）\n", beats,
+                     static_cast<unsigned> (hbInterval), static_cast<unsigned> (S.lastSec ()));
+        // 间隔检查**只报不判坏**：SIGSTOP、编译抢 CPU 都会把间隔拉长，判坏会误伤。
+        const std::uint32_t limit = hbInterval == 0 ? 0 : hbInterval * 3;
+        if (S.maxBeatGap () > limit && limit > 0)
+            std::printf ("心跳间隔：最大 %u 秒（第 %u 秒 → 第 %u 秒之间没有心跳）——"
+                         "超过 %u×%u 秒，**只提示不判坏**（进程被 SIGSTOP 或机器过载都长这样）\n",
+                         static_cast<unsigned> (S.maxBeatGap ()),
+                         static_cast<unsigned> (S.gapFromSec ()),
+                         static_cast<unsigned> (S.gapToSec ()), 3u,
+                         static_cast<unsigned> (hbInterval));
+        else if (limit > 0)
+            std::printf ("心跳间隔：最大 %u 秒，都在 %u 秒以内（节奏正常）\n",
+                         static_cast<unsigned> (S.maxBeatGap ()), limit);
     }
 
-    std::printf ("完整性：共 %zu 条，序号 1–%zu 连续（没有缺行，也没有重排）\n", S.size (), S.lastSeq ());
     if (S.verified ())
-        std::printf ("签名：通过（每行 MAC 都对得上：%zu/%zu）\n", S.size (), S.size ());
+        std::printf ("签名：通过（每行 MAC 都对得上：%zu/%zu）\n", S.totalLines (), S.totalLines ());
     else
         std::printf ("签名：未验证（%zu 行都带 MAC，但没给 --key —— 读得通，「没被改过」这条悬着）\n",
-                     S.size ());
+                     S.totalLines ());
     if (S.tailPartial () > 0)
         std::printf ("尾部：有 1 行没写完（进程死在写它那一刻，已忽略 —— 不是坏账，但也别把它算进任何统计）\n");
     else
@@ -323,6 +365,11 @@ static int printStream (const std::string &path, long top, const auth::Secret *k
     std::printf ("时间：本次运行第 %u–%u 秒（同一次运行内可比；跨运行不可比 —— 这条口径从 M33 起没变）\n",
                  static_cast<unsigned> (S.firstSec ()), static_cast<unsigned> (S.lastSec ()));
 
+    if (sRows == 0)
+    {
+        std::printf ("按 SA / 按对象：没有挡回，无内容\n");
+        return 0;
+    }
     std::printf ("按 SA（谁在撞墙）：\n");
     {
         std::vector<std::uint16_t> sas;
@@ -400,6 +447,7 @@ int main (int argc, char **argv)
     std::vector<std::string> mergePaths;
     std::string              streamPath;
     long                     top = -1;
+    std::uint32_t            hbInterval = 2;   // M37：账里心跳行的周期（默认 2 秒，与网关一致）
     auth::Secret             key{};
     bool                     haveKey = false;
 
@@ -439,6 +487,22 @@ int main (int argc, char **argv)
             top = v;
             ++i;
         }
+        // M37：账里心跳行的周期（只用来判断"间隔是不是异常长"）。
+        //   它不改变账的内容，改的是"怎么读"——所以给了也不影响验签与连续性。
+        else if (a == "--heartbeat-interval" && i + 1 < argc)
+        {
+            bool ok = true;
+            long v = 0;
+            for (const char *p = argv[i + 1]; *p != '\0'; ++p)
+            {
+                if (*p < '0' || *p > '9') { ok = false; break; }
+                v = v * 10 + (*p - '0');
+                if (v > 3600) { ok = false; break; }
+            }
+            if (!ok) { usage (argv[0]); return 2; }
+            hbInterval = static_cast<std::uint32_t> (v);
+            ++i;
+        }
         else { usage (argv[0]); return 2; }
     }
 
@@ -454,7 +518,7 @@ int main (int argc, char **argv)
     }
 
     const auth::Secret *k = haveKey ? &key : nullptr;
-    if (!streamPath.empty ()) return printStream (streamPath, top, k);
+    if (!streamPath.empty ()) return printStream (streamPath, top, k, hbInterval);
     if (!mergePaths.empty ()) return printMerge (mergePaths, top, k);
 
     deny::DenyLedger L;

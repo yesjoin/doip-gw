@@ -133,7 +133,7 @@ bool DoIpTcpServer::open (std::string &err)
             return false;
         }
         std::string sw;
-        if (!denyStream_.open (cfg_.denyStreamPath, denySignKey_, sw))
+        if (!denyStream_.open (cfg_.denyStreamPath, denySignKey_, cfg_.denyHeartbeatSec, sw))
         {
             err = "流式账打不开：" + sw;
             close ();
@@ -157,6 +157,13 @@ bool DoIpTcpServer::open (std::string &err)
 
 void DoIpTcpServer::close ()
 {
+    // M37：正常关闭 = 这一趟结束 → 写收尾行 Z（"这份账完整"的唯一凭证）。
+    //   写失败只记录（writeFailures），不影响关闭；账会被读成"片段"。
+    if (denyStream_.opened () && !denyStream_.closed ())
+    {
+        std::string twin;
+        denyStream_.closeWithTail (deny::nowSec (), twin);
+    }
     // M36：流式账跟着 server 关（已写的行不受影响：每行写完就 fflush 过）。
     denyStream_.close ();
 #if DOIP_HAS_POSIX
@@ -1023,6 +1030,10 @@ void DoIpTcpServer::runFor (std::chrono::milliseconds dur)
 
         pumpTimers (std::chrono::steady_clock::now ());
 
+        // ★ M37：心跳。主循环最多睡 100ms，所以 2 秒的心跳误差不超过一轮。
+        //   tick 自己判断"到点没有"——调用方每轮无脑调一次就行。
+        denyStream_.tick (deny::nowSec ());
+
         // ★ M12：先把"边到边"的答案放出去，再去捞整轮的结果。
         //   顺序有意：一条答案在广播还没结束时就应该到诊断仪手里，
         //   放到 asyncTake 后面等于又攒了一轮（最慢那台说了算）。
@@ -1044,6 +1055,16 @@ void DoIpTcpServer::runFor (std::chrono::milliseconds dur)
         }
     }
 #endif
+
+    // ★ M37：跑满时长、正常退出 = 这一趟结束了 → 写收尾行 Z。
+    //   写在这里而不是 close()，是因为**调用方要在 close 之前打印退账摘要**，
+    //   否则摘要会说「没有收尾行」，而账其实收得好好的（这条正是 e2e 抓出来的）。
+    //   close() 里还留一份兜底：runFor 没跑到就关（异常路径）。
+    if (denyStream_.opened () && !denyStream_.closed ())
+    {
+        std::string twin;
+        denyStream_.closeWithTail (deny::nowSec (), twin);
+    }
 }
 
 } // namespace doip

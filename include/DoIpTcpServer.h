@@ -104,6 +104,11 @@ struct TcpServerConfig
     //   与聚合账可以同时开：一个给"事后阅读"，一个给"现场留痕"。
     //   必须配 --deny-sign-key：每行不签名，流式账就没法逐行自证，也就失去意义。
     std::string       denyStreamPath;
+    // ---- M37：心跳与收尾 ----
+    //   心跳行 H 每 N 秒写一行（没有挡回也写）：账有了"时间刻度"，
+    //   才能说"到第几秒为止是完整的"。0 = 不写心跳（对照腿用）。
+    //   收尾行 Z 在正常退出时写最后一行：它是"这份账完整"的唯一凭证。
+    std::uint32_t     denyHeartbeatSec = 2;
 
     // M6：谁能当诊断目标。为空 = 只认 entityAddress 自己（M3 语义）。
     std::function<bool (std::uint16_t)> targetKnown;

@@ -53,10 +53,14 @@ start_ecu() {
 
 gw_args() {
     local port="$1" ledger="$2" stream="$3" sign="$4"
+    # M37 之后：正常退出会多写一行收尾 Z；心跳默认 2 秒会往账里插 H。
+    # 这条腿要验的是"M36 的行与序号"，所以**关掉心跳**（件数才定得下来），
+    # 并接受多出来的那 1 行 Z（它由 m37_e2e.sh 专门验）。
     ARGS=(--iface vcan0 --port "$port" --seconds 9
         --route 0x0006:18DA00F1:18DAF100:网关ECU --power-mode 1
         --enforce-ops --grant 0E00:read --grant 0E01:write --default-grant read
-        --did-guard --did-default guarded --did F1B0:secret)
+        --did-guard --did-default guarded --did F1B0:secret
+        --deny-heartbeat 0)
     if [ -n "$ledger" ]; then ARGS+=(--deny-ledger "$ledger"); fi
     if [ -n "$stream" ]; then ARGS+=(--deny-stream "$stream"); fi
     if [ -n "$sign" ]; then ARGS+=(--deny-sign-key "$sign"); fi
@@ -93,15 +97,15 @@ run_once "$PORT" 0E00 6 "" "$S1" "$KEY1"
 ck "0" "$?" "run1：撞 6 次全中"
 ck "6" "$(sed -n 's/^HIT_33=//p' "$TMP/hit.0E00.$PORT.log")" "run1 撞中 6 次"
 ck "1" "$(sed -n '1p' "$S1" | grep -cF 'DOIPSTREAM 1')" "头行是 DOIPSTREAM 1"
-ck "7" "$(wc -l < "$S1")" "文件 7 行（1 行头 + 6 条记录）"
-ck "0" "$(awk 'NR>1 {if (length($0)!=69) bad++} END {print bad+0}' "$S1")" "每条记录正好 69 字符"
+ck "8" "$(wc -l < "$S1")" "文件 8 行（1 行头 + 6 条记录 + 1 行收尾 Z）"
+ck "0" "$(awk '$1=="S" && length($0)!=69 {bad++} END {print bad+0}' "$S1")" "每条挡回行正好 69 字符"
 ck "1" "$(grep -cF '流式账：写到' "$TMP/gw.$PORT.log")" "网关横幅说清流式账路径"
-ck "1" "$(grep -cF '已写到第 6 条' "$TMP/gw.$PORT.log")" "退账说清写到第几条"
+grep -qF '挡回 6 条' "$TMP/gw.$PORT.log"; ck "0" "$?" "退账说清挡回几次"
 
 "$DN" --stream "$S1" --key "$KEY1" > "$TMP/s1.log" 2>&1
 ck "0" "$?" "给对的 key → 退 0"
-ck "1" "$(grep -cF '完整性：共 6 条，序号 1–6 连续' "$TMP/s1.log")" "序号 1–6 连续"
-ck "1" "$(grep -cF '签名：通过（每行 MAC 都对得上：6/6）' "$TMP/s1.log")" "每行 MAC 全通过"
+ck "1" "$(grep -cF '完整性：共 7 行（挡回 6 + 心跳 0 + 收尾 1）' "$TMP/s1.log")" "完整性：6 条挡回 + 1 行收尾"
+ck "1" "$(grep -cE '签名：通过（每行 MAC 都对得上：7/7）' "$TMP/s1.log")" "每行 MAC 全通过（含收尾行）"
 ck "1" "$(grep -cF '合计：6 次挡回（一条一行，不聚合、不丢弃）' "$TMP/s1.log")" "合计 6 次，明说不聚合"
 ck "1" "$(grep -cF '尾部：没有未写完的行' "$TMP/s1.log")" "正常退出时没有半行"
 
@@ -161,7 +165,8 @@ PYEOF
 "$DN" --stream "$TMP/half.txt" --key "$KEY1" > "$TMP/half.log" 2>&1
 ck "0" "$?" "尾部半行 → 退 0（不是坏账）"
 ck "1" "$(grep -cF '尾部：有 1 行没写完' "$TMP/half.log")" "报出尾部有 1 行没写完"
-ck "1" "$(grep -cF '完整性：共 5 条' "$TMP/half.log")" "半截那行被忽略，只算前 5 条"
+ck "1" "$(grep -cF '完整性：共 6 行（挡回 6 + 心跳 0）' "$TMP/half.log")" "砍掉的是收尾行：6 条挡回一条不少"
+ck "1" "$(grep -cF '收尾：未正常收尾' "$TMP/half.log")" "半截的 Z 不算收尾（只能当片段）"
 
 # ============================================================================
 echo "=== 段四：进程被 kill -9，已经写下的行都还在 ==="
@@ -178,10 +183,10 @@ kill -9 "$GWK" 2>/dev/null
 wait "$GWK" 2>/dev/null
 sleep 0.6
 ck "5" "$(wc -l < "$TMP/kill.txt")" "被 kill -9 之后文件仍有 1 行头 + 4 条"
-ck "0" "$(grep -cF '已写到第' "$TMP/gw.kill.log")" "进程没能正常收尾（没有退账摘要）"
+ck "0" "$(grep -cF '行（挡回' "$TMP/gw.kill.log")" "进程没能正常收尾（没有退账摘要）"
 "$DN" --stream "$TMP/kill.txt" --key "$KEY1" > "$TMP/kill.log" 2>&1
 ck "0" "$?" "被 kill -9 的账仍然验得过"
-ck "1" "$(grep -cF '完整性：共 4 条，序号 1–4 连续' "$TMP/kill.log")" "4 条都在、序号连续"
+ck "1" "$(grep -cF '完整性：共 4 行（挡回 4 + 心跳 0）' "$TMP/kill.log")" "4 条都在、序号连续"
 ck "1" "$(grep -cF '签名：通过' "$TMP/kill.log")" "每条 MAC 都还在"
 clean_state
 

@@ -48,12 +48,27 @@ static deny::StreamEntry mk (std::uint16_t sa, std::uint8_t sid, std::uint16_t d
     return e;
 }
 
-// 造一段流：头行 + 若干条（序号自动 1,2,3…）
+// 造一段流：头行 + 若干条挡回（序号自动 1,2,3…）
 static std::string makeStream (const auth::Secret &k, const std::vector<deny::StreamEntry> &es)
 {
     std::string t = "DOIPSTREAM 1\n";
     for (std::size_t i = 0; i < es.size (); ++i)
         t += deny::streamLine (i + 1, es[i], k) + "\n";
+    return t;
+}
+
+// M37：造一份"挡回 + 心跳 + 收尾"的完整账。序号三种行共用一套，所以 seq 一路累加。
+static std::string makeFull (const auth::Secret &k, const std::vector<deny::StreamEntry> &es,
+                             const std::vector<std::uint32_t> &beats, std::uint32_t zSec,
+                             bool withZ = true)
+{
+    std::string  t = "DOIPSTREAM 1\n";
+    std::size_t  seq = 0;
+    for (const auto &e : es) t += deny::streamLine (++seq, e, k) + "\n";
+    for (auto b : beats) t += deny::beatLine (++seq, b, k) + "\n";
+    //   ★ 这里必须分开写：closeLine (++seq, zSec, seq, …) 是"同一变量在同一个表达式里
+    //     既改又读"，求值顺序未定义 —— gcc 的 -Wsequence-point 会直接当错误（-Werror 下）。
+    if (withZ) { ++seq; t += deny::closeLine (seq, zSec, seq, k) + "\n"; }
     return t;
 }
 
@@ -89,7 +104,7 @@ int main ()
             std::size_t p = t.find ('\n') + 1;
             lineLen = t.find ('\n', p) - p;
         }
-        CHECK (lineLen == deny::kStreamLineLen, "A2 一条正好 69 字符");
+        CHECK (lineLen == deny::kLineS, "A2 一条正好 69 字符");
         CHECK (lineLen == deny::streamLine (1, es[0], k1).size (), "A3 写出来的行与常量一致");
 
         deny::StreamLedger L;
@@ -109,7 +124,7 @@ int main ()
         deny::StreamLedger L;
         std::string why;
         CHECK (t.find ("S 000001 ") != std::string::npos, "B1 第一条序号是 000001");
-        CHECK (deny::StreamLedger::parse (t, L, why, &k1) && L.lastSeq () == 3, "B2 序号 1–3 连续");
+        CHECK (deny::StreamLedger::parse (t, L, why, &k1) && L.totalLines () == 3, "B2 序号 1–3 连续");
 
         // B3：删掉中间那行（第 2 条）→ 序号 1,3 → 缺格
         std::string t2 = t;
@@ -259,6 +274,128 @@ int main ()
         std::string w4;
         CHECK (!deny::StreamLedger::parse (poke (t, 1, 26, '3'), L4, w4, &k1),
                "F4 why 写成 3（越界）→ 判坏");
+    }
+
+    // ---- G 序号要撑过 10（4 项）----
+    //   ★ 这一组是 M37 抓出来的真 bug 的钉子：M36 写出十进制 seq、读回却用 parseHex。
+    //     前 9 条两种进制同形，第 10 条起 10 会被读成 16 —— 样本不到 10 条就永远看不见。
+    {
+        std::vector<deny::StreamEntry> many;
+        for (int i = 0; i < 12; ++i)
+            many.push_back (mk (0x0E00, 0x22, 0xF1B0, F, R, deny::Reason::DidLevel,
+                                static_cast<std::uint32_t> (100 + i)));
+        const std::string t12 = makeStream (k1, many);
+
+        deny::StreamLedger L1;
+        std::string w1;
+        CHECK (deny::StreamLedger::parse (t12, L1, w1, &k1) && L1.size () == 12 && L1.totalLines () == 12,
+               "G1 12 条读回：12 条，序号 1–12 连续（撑过 10 这一步）");
+        CHECK (t12.find ("S 000010 ") != std::string::npos, "G2 第 10 条的序号写成十进制 000010");
+        CHECK (deny::dec6 (10) == "000010", "G3 dec6(10) 是 000010（不是 00000A）");
+
+        // G4：把第 10 条的序号手改成十六进制写法 00000A → 必须被抓（"10 不是 16"）
+        std::string g4 = t12;
+        {
+            const std::size_t p = g4.find ("S 000010 ");
+            g4[p + 7] = 'A';   // 第 10 条 seq 的末位:0 → A（得到 00001A = 26，读不回 10）
+        }
+        deny::StreamLedger L4;
+        std::string w4;
+        CHECK (!deny::StreamLedger::parse (g4, L4, w4, &k1) && w4.find ("十进制") != std::string::npos,
+               "G4 序号写成 00000A → 判坏，报「不是 6 位十进制」");
+    }
+
+    // ---- H 收尾行 Z（7 项）----
+    {
+        const std::string full = makeFull (k1, es, {4, 8}, 16);
+        deny::StreamLedger L1;
+        std::string w1;
+        CHECK (deny::StreamLedger::parse (full, L1, w1, &k1) && L1.closed (),
+               "H1 有合法的 Z 行 → closed()（这是「账完整」的唯一凭证）");
+        CHECK (L1.totalLines () == 6, "H2 总行数 6 = 3 条挡回 + 2 条心跳 + 1 条收尾");
+
+        // H3：删掉 Z → 能读，但不 closed（只能当片段）
+        std::string h3 = makeFull (k1, es, {4, 8}, 16, false);
+        deny::StreamLedger L3;
+        std::string w3;
+        CHECK (deny::StreamLedger::parse (h3, L3, w3, &k1) && !L3.closed (),
+               "H3 没有 Z → 能读，但报「未正常收尾」（不是坏账，只是片段）");
+        CHECK (L3.totalLines () == 5, "H4 没有 Z 时总行数 5");
+
+        // H5：Z 说的总行数与实际不符（7 vs 6）—— 这是"拿密钥删了行又重签收尾"的样子，
+        //     所以 MAC 必须是好的：直接手造一条 total 错的 Z，而不是改字符（改字符只会撞上 MAC）。
+        {
+            const std::string h5 =
+                makeFull (k1, es, {4, 8}, 16, false) + deny::closeLine (6, 16, 7, k1) + "\n";
+            deny::StreamLedger L5;
+            std::string w5;
+            CHECK (!deny::StreamLedger::parse (h5, L5, w5, &k1) && w5.find ("被删了") != std::string::npos,
+                   "H5 Z 的总行数被改成 7（实际 6，MAC 仍是好的）→ 判坏，报「中间有行被删了」");
+        }
+
+        // H6：Z 后面再塞一条 → 收尾之后不该再有记录
+        {
+            std::string h6 = full;
+            h6 += deny::beatLine (7, 20, k1) + "\n";
+            deny::StreamLedger L6;
+            std::string w6;
+            CHECK (!deny::StreamLedger::parse (h6, L6, w6, &k1) && w6.find ("收尾之后") != std::string::npos,
+                   "H6 Z 不是最后一行 → 判坏，报「收尾之后不该再有记录」");
+        }
+
+        // H7：改 Z 行的字符（MAC 不符）
+        {
+            std::string h7 = poke (full, 6, 20, '9');   // 第 6 行 = Z，列 20 = total 部
+            deny::StreamLedger L7;
+            std::string w7;
+            CHECK (!deny::StreamLedger::parse (h7, L7, w7, &k1) && w7.find ("MAC 不符") != std::string::npos,
+                   "H7 改 Z 行一位 → 判坏，报「MAC 不符」");
+        }
+    }
+
+    // ---- I 心跳行 H（7 项）----
+    {
+        const std::string full = makeFull (k1, es, {4, 8}, 16);
+        deny::StreamLedger L1;
+        std::string w1;
+        CHECK (deny::StreamLedger::parse (full, L1, w1, &k1) && L1.heartbeats () == 2,
+               "I1 两条心跳读回 heartbeats() == 2");
+        CHECK (deny::beatLine (4, 4, k1).size () == deny::kLineH, "I2 心跳行正好 50 字符");
+        CHECK (deny::closeLine (6, 16, 6, k1).size () == deny::kLineZ, "I3 收尾行正好 57 字符");
+
+        // I4：心跳与收尾之间的间隔也要算进"最大间隔"（H@8 → Z@16 = 8 秒）
+        CHECK (L1.maxBeatGap () == 8 && L1.gapFromSec () == 8 && L1.gapToSec () == 16,
+               "I4 最大心跳间隔 8 秒（第 8 秒 → 第 16 秒）");
+
+        // I5：删掉中间一条心跳 → 序号断 → 判坏
+        {
+            std::string i5 = makeFull (k1, es, {4, 8}, 16);
+            const std::size_t hp = i5.find ("\nH ");
+            const std::size_t he = i5.find ('\n', hp + 1) + 1;
+            i5.erase (hp + 1, he - hp - 1);
+            deny::StreamLedger L5;
+            std::string w5;
+            CHECK (!deny::StreamLedger::parse (i5, L5, w5, &k1), "I5 删掉一条心跳 → 序号留空档 → 判坏");
+        }
+
+        // I6：改心跳的秒 → MAC 不符
+        {
+            std::string i6 = poke (full, 5, 15, 'A');   // 第 5 行 = 第 2 条心跳，列 15 = 秒部
+            deny::StreamLedger L6;
+            std::string w6;
+            CHECK (!deny::StreamLedger::parse (i6, L6, w6, &k1) && w6.find ("MAC 不符") != std::string::npos,
+                   "I6 改心跳的秒一位 → 判坏，报「MAC 不符」");
+        }
+
+        // I7：只有心跳、一次都没挡回 —— 合法（"这一趟在跑，但没人撞墙"）
+        {
+            const std::string beatsOnly = makeFull (k1, {}, {2, 4}, 6);
+            deny::StreamLedger L7;
+            std::string w7;
+            CHECK (deny::StreamLedger::parse (beatsOnly, L7, w7, &k1) && L7.size () == 0 &&
+                   L7.heartbeats () == 2 && L7.closed (),
+                   "I7 只有心跳 + 收尾、0 条挡回 → 合法（这是「在跑但没人撞墙」）");
+        }
     }
 
     std::printf ("通过 %d 项，失败 %d 项\n", gPass, gFail);
