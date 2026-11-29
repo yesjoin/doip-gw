@@ -1065,6 +1065,38 @@ void DoIpTcpServer::runFor (std::chrono::milliseconds dur)
         std::string twin;
         denyStream_.closeWithTail (deny::nowSec (), twin);
     }
+
+    // ★ M38：写完 Z 再写信封 —— **顺序不能反**。
+    //   两次写之间一定有窗口，进程随时可能死在那儿：
+    //     先 Z 后信封 → 窗口里是「账完整、没有信封」→ 读成「完整、无旁证」= 不误报
+    //     先信封后 Z → 窗口里是「信封说有 N 行，账只有 N-1 行」→ 误报「账被截了」
+    //   一次假警报之后，就没人再信这张表了。
+    //   另外：信封只在这一趟真的收尾了（closed）才写 —— 没收尾的账没有"应有的样子"可言。
+    if (!cfg_.denyEnvelopePath.empty ())
+    {
+        if (!denyStream_.closed ())
+        {
+            envelopeFailed_  = true;
+            envelopeError_   = "账没有正常收尾（没有 Z 行），不写信封 —— 没有收尾就没有「应有的样子」";
+        }
+        else
+        {
+            deny::Envelope env;
+            std::string    ew;
+            // 先读落盘文件造信封（信任"实际写成了什么"，不信任"我以为写了什么"），
+            // 再落盘。两步都可能失败，失败原因都要能传到退账摘要里。
+            if (!deny::envelopeFromFile (cfg_.denyStreamPath, deny::nowSec (), env, ew) ||
+                !deny::envelopeWrite (cfg_.denyEnvelopePath, env, denySignKey_, ew))
+            {
+                envelopeFailed_ = true;
+                envelopeError_  = ew;
+            }
+            else
+            {
+                envelopeWritten_ = true;
+            }
+        }
+    }
 }
 
 } // namespace doip

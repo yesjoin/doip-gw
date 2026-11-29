@@ -177,6 +177,10 @@ target_include_directories(denysig-selftest PRIVATE include)
 add_executable(denystream-selftest tests/denystream_selftest.cpp)
 target_include_directories(denystream-selftest PRIVATE include)
 
+# M38：账的信封（E 行定长 116 / 总行数 / 末尾 MAC / 全文摘要 / 信封自带 MAC）
+add_executable(denyenvelope-selftest tests/denyenvelope_selftest.cpp)
+target_include_directories(denyenvelope-selftest PRIVATE include)
+
 # ---- 工具 ----
 add_executable(doip-dump tools/doip_dump.cpp)
 target_link_libraries(doip-dump PRIVATE doip-codec)
@@ -242,4 +246,5 @@ add_test(NAME doip-denyledger COMMAND denyledger-selftest)
 add_test(NAME doip-denymerge  COMMAND denymerge-selftest)
 add_test(NAME doip-denysig    COMMAND denysig-selftest)
 add_test(NAME doip-denystream  COMMAND denystream-selftest)
-set_tests_properties(doip-codec doip-discovery doip-routing doip-diagnostic doip-isotp doip-route doip-pool doip-collector doip-stream doip-registry doip-entity doip-flash doip-session doip-reset doip-integrity doip-precheck doip-policy doip-keyring doip-keyringstore doip-keyringstamp doip-keyringlog doip-activationauth doip-sourceslot doip-slotledger doip-oppermission doip-didpolicy doip-denyledger doip-denymerge doip-denysig doip-denystream PROPERTIES LABELS unit)
+add_test(NAME doip-denyenvelope COMMAND denyenvelope-selftest)
+set_tests_properties(doip-codec doip-discovery doip-routing doip-diagnostic doip-isotp doip-route doip-pool doip-collector doip-stream doip-registry doip-entity doip-flash doip-session doip-reset doip-integrity doip-precheck doip-policy doip-keyring doip-keyringstore doip-keyringstamp doip-keyringlog doip-activationauth doip-sourceslot doip-slotledger doip-oppermission doip-didpolicy doip-denyledger doip-denymerge doip-denysig doip-denystream doip-denyenvelope PROPERTIES LABELS unit)

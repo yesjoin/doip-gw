@@ -28,6 +28,7 @@
 #include "DenyLedger.h"
 #include "DenyMerge.h"
 #include "DenyStream.h"
+#include "DenyEnvelope.h"
 #include "DidPolicy.h"
 #include "OpPermission.h"
 
@@ -50,7 +51,9 @@ static void usage (const char *me)
                   "      --key   ：签名密钥（64 位十六进制）。给了就验：\n"
                   "                聚合账验 SIG（M35）、流式账验每行 MAC（M36）\n"
                   "      --top   ：明细里最多列前 N 条（按次数降序），默认全部\n"
-                  "      --heartbeat-interval：账里心跳行的周期（默认 2 秒）；只影响「间隔是否异常长」的判断\n",
+                  "      --heartbeat-interval：账里心跳行的周期（默认 2 秒）；只影响「间隔是否异常长」的判断\n"
+                  "      --envelope：信封文件（只与 --stream 同用）。给了就核「账有没有被截过」：\n"
+                  "                行数 / 末尾 MAC / 全文摘要 三项逐一对；对不上退 1\n",
                   me, me, me);
 }
 
@@ -293,7 +296,7 @@ static int printMerge (const std::vector<std::string> &paths, long top, const au
 //     ① "到第几秒为止是完整的"（心跳行 H 给的刻度）；
 //     ② "这份账是完整的，还是只是个片段"（收尾行 Z 给的凭证）。
 static int printStream (const std::string &path, long top, const auth::Secret *key,
-                        std::uint32_t hbInterval)
+                        std::uint32_t hbInterval, const std::string &envelopePath)
 {
     deny::StreamLedger S;
     std::string why;
@@ -321,6 +324,45 @@ static int printStream (const std::string &path, long top, const auth::Secret *k
         std::printf ("收尾：未正常收尾（没有 Z 行）—— 这份账只能当「到第 %u 秒的片段」"
                      "（被 kill / 掉电 / 收尾写失败，都长这样）\n",
                      static_cast<unsigned> (S.lastSec ()));
+
+    // ★ M38：信封 —— 另存一处的「应有的样子」。
+    //   为什么它必须放在「收尾」之后：收尾回答「这份账自己说它完整吗」，
+    //   信封回答「拿着另一处的记录去核，这张说法可不可信」。两问分开问，才不会被一句"完整"糊过去。
+    //   判坏时退 1：信封对不上，说明账被截/被改，不能拿它做任何结论。
+    if (!envelopePath.empty ())
+    {
+        deny::Envelope env;
+        std::string    ew;
+        if (!deny::envelopeLoad (envelopePath, env, ew, key))
+        {
+            std::fprintf (stderr, "信封读不出来：%s\n", ew.c_str ());
+            if (key != nullptr)
+                std::fprintf (stderr, "  （已经用 --key 验过：信封被改过，或者不是这把密钥签的）\n");
+            return 1;
+        }
+        std::string text, rw;
+        if (!deny::readWholeFile (path, text, rw))
+        {
+            std::fprintf (stderr, "账读不回来：%s\n", rw.c_str ());
+            return 1;
+        }
+        const deny::EnvelopeVerdict v = deny::envelopeCheck (env, text);
+        if (v.status == deny::EnvelopeVerdict::Match)
+            std::printf ("信封：对上了（信封记 %u 行含头行 / 末尾 %s… / 摘要 %s…，账里逐项一致）\n",
+                         static_cast<unsigned> (env.total), env.tailMac.substr (0, 8).c_str (),
+                         env.digest.substr (0, 8).c_str ());
+        else
+        {
+            std::printf ("信封：**对不上** —— %s\n", v.why.c_str ());
+            std::printf ("  这就是信封存在的理由：光看账自己，删掉 Z 只是「片段」；"
+                         "有了另一处的记录，才知道它原本有收尾、被谁拿走了。\n");
+            return 1;
+        }
+    }
+    else
+    {
+        std::printf ("信封：没给（加 --envelope <文件> 才能验「这份账是不是被截过」）\n");
+    }
 
     // ★ 心跳：时间刻度。没有它，"第 30 秒到第 200 秒什么都没发生"和"这几秒进程根本没在跑"分不开。
     const std::size_t beats = S.heartbeats ();
@@ -446,6 +488,7 @@ int main (int argc, char **argv)
     std::string              path;
     std::vector<std::string> mergePaths;
     std::string              streamPath;
+    std::string              envelopePath;   // M38：信封（只与 --stream 一起用）
     long                     top = -1;
     std::uint32_t            hbInterval = 2;   // M37：账里心跳行的周期（默认 2 秒，与网关一致）
     auth::Secret             key{};
@@ -458,6 +501,9 @@ int main (int argc, char **argv)
             path = argv[++i];
         else if (a == "--stream" && i + 1 < argc)
             streamPath = argv[++i];
+        // M38：信封。它不改变账的内容，只提供"另一处"的说法来核对。
+        else if (a == "--envelope" && i + 1 < argc)
+            envelopePath = argv[++i];
         else if (a == "--key" && i + 1 < argc)
         {
             if (!auth::parseSecret (argv[i + 1], key))
@@ -518,7 +564,7 @@ int main (int argc, char **argv)
     }
 
     const auth::Secret *k = haveKey ? &key : nullptr;
-    if (!streamPath.empty ()) return printStream (streamPath, top, k, hbInterval);
+    if (!streamPath.empty ()) return printStream (streamPath, top, k, hbInterval, envelopePath);
     if (!mergePaths.empty ()) return printMerge (mergePaths, top, k);
 
     deny::DenyLedger L;

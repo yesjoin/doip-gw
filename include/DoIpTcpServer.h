@@ -40,6 +40,7 @@
 #include "DidPolicy.h"           // M31：DID 白名单（读什么也分档）
 #include "DenyLedger.h"          // M33：越权账（谁在试探什么，挡了多少次）
 #include "DenyStream.h"          // M36：流式账（一条一行，边写边落，逐行自证）
+#include "DenyEnvelope.h"        // M38：账的信封（总行数 / 末尾 MAC / 全文摘要，另存一处）
 #include "SlotLedger.h"          // M29：位子租约账（把 ECU 的"第几号位子"还原成"哪台 SA"）
 #include "StreamLedger.h"   // M12：边收边发的记账（纯逻辑）
 #include "TesterRegistry.h" // M13：实体级的 tester 地址仲裁（纯逻辑）
@@ -109,6 +110,12 @@ struct TcpServerConfig
     //   才能说"到第几秒为止是完整的"。0 = 不写心跳（对照腿用）。
     //   收尾行 Z 在正常退出时写最后一行：它是"这份账完整"的唯一凭证。
     std::uint32_t     denyHeartbeatSec = 2;
+
+    // ---- M38：账的信封 ----
+    //   非空才写：正常收尾（写完 Z）之后，把「总行数 / 末尾 MAC / 全文摘要」另存一份。
+    //   两侧都被改才成立 —— 单改账文件或单改信封，另一处立刻露。
+    //   必须配 --deny-stream 与 --deny-sign-key（信封是给流式账做旁证的）。
+    std::string       denyEnvelopePath;
 
     // M6：谁能当诊断目标。为空 = 只认 entityAddress 自己（M3 语义）。
     std::function<bool (std::uint16_t)> targetKnown;
@@ -199,6 +206,10 @@ public:
     }
     // M36：流式账是**边写边落**的，退出时不用再存，只需要报"写了多少条 / 失败几次"。
     const deny::DenyStream &denyStream () const { return denyStream_; }
+    // M38：信封写没写、为什么没写（退账摘要要用它说清楚）。
+    bool envelopeWritten () const { return envelopeWritten_; }
+    bool envelopeFailed () const { return envelopeFailed_; }
+    const std::string &envelopeError () const { return envelopeError_; }
     std::size_t opDenied () const { return opDenied_; }
     std::size_t opDeniedRead () const { return opDeniedRead_; }
     std::size_t opDeniedWrite () const { return opDeniedWrite_; }
@@ -285,6 +296,10 @@ private:
     auth::Secret    denySignKey_{};       // M35：账的签名密钥（不给就写 v1）
     bool            haveDenySignKey_ = false;
     deny::DenyStream denyStream_;         // M36：流式账（一条挡回一行，边写边落）
+    // M38：信封的落盘结果（写给退账摘要看，不参与业务逻辑）
+    bool            envelopeWritten_ = false;
+    bool            envelopeFailed_  = false;
+    std::string     envelopeError_;
     std::size_t     opDenied_       = 0;
     std::size_t     opDeniedRead_   = 0;
     std::size_t     opDeniedWrite_  = 0;
