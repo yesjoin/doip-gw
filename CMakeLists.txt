@@ -185,6 +185,10 @@ target_include_directories(denyenvelope-selftest PRIVATE include)
 add_executable(auditreport-selftest tests/auditreport_selftest.cpp)
 target_include_directories(auditreport-selftest PRIVATE include)
 
+# M41：巡检基线（便条：格式往返 + SUM 防手滑 + 只报变化）
+add_executable(checkpointbaseline-selftest tests/checkpointbaseline_selftest.cpp)
+target_include_directories(checkpointbaseline-selftest PRIVATE include)
+
 # ---- 工具 ----
 add_executable(doip-dump tools/doip_dump.cpp)
 target_link_libraries(doip-dump PRIVATE doip-codec)
@@ -256,4 +260,5 @@ add_test(NAME doip-denysig    COMMAND denysig-selftest)
 add_test(NAME doip-denystream  COMMAND denystream-selftest)
 add_test(NAME doip-denyenvelope COMMAND denyenvelope-selftest)
 add_test(NAME doip-auditreport COMMAND auditreport-selftest)
-set_tests_properties(doip-codec doip-discovery doip-routing doip-diagnostic doip-isotp doip-route doip-pool doip-collector doip-stream doip-registry doip-entity doip-flash doip-session doip-reset doip-integrity doip-precheck doip-policy doip-keyring doip-keyringstore doip-keyringstamp doip-keyringlog doip-activationauth doip-sourceslot doip-slotledger doip-oppermission doip-didpolicy doip-denyledger doip-denymerge doip-denysig doip-denystream doip-denyenvelope doip-auditreport PROPERTIES LABELS unit)
+add_test(NAME doip-checkpoint COMMAND checkpointbaseline-selftest)
+set_tests_properties(doip-codec doip-discovery doip-routing doip-diagnostic doip-isotp doip-route doip-pool doip-collector doip-stream doip-registry doip-entity doip-flash doip-session doip-reset doip-integrity doip-precheck doip-policy doip-keyring doip-keyringstore doip-keyringstamp doip-keyringlog doip-activationauth doip-sourceslot doip-slotledger doip-oppermission doip-didpolicy doip-denyledger doip-denymerge doip-denysig doip-denystream doip-denyenvelope doip-auditreport doip-checkpoint PROPERTIES LABELS unit)
