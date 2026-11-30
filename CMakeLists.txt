@@ -193,6 +193,10 @@ target_include_directories(checkpointbaseline-selftest PRIVATE include)
 add_executable(watchdecision-selftest tests/watchdecision_selftest.cpp)
 target_include_directories(watchdecision-selftest PRIVATE include)
 
+# M43：车队清单与汇总（最脏的排第一，纯逻辑）
+add_executable(fleetreport-selftest tests/fleetreport_selftest.cpp)
+target_include_directories(fleetreport-selftest PRIVATE include)
+
 # ---- 工具 ----
 add_executable(doip-dump tools/doip_dump.cpp)
 target_link_libraries(doip-dump PRIVATE doip-codec)
@@ -266,4 +270,5 @@ add_test(NAME doip-denyenvelope COMMAND denyenvelope-selftest)
 add_test(NAME doip-auditreport COMMAND auditreport-selftest)
 add_test(NAME doip-checkpoint COMMAND checkpointbaseline-selftest)
 add_test(NAME doip-watch COMMAND watchdecision-selftest)
-set_tests_properties(doip-codec doip-discovery doip-routing doip-diagnostic doip-isotp doip-route doip-pool doip-collector doip-stream doip-registry doip-entity doip-flash doip-session doip-reset doip-integrity doip-precheck doip-policy doip-keyring doip-keyringstore doip-keyringstamp doip-keyringlog doip-activationauth doip-sourceslot doip-slotledger doip-oppermission doip-didpolicy doip-denyledger doip-denymerge doip-denysig doip-denystream doip-denyenvelope doip-auditreport doip-checkpoint doip-watch PROPERTIES LABELS unit)
+add_test(NAME doip-fleet COMMAND fleetreport-selftest)
+set_tests_properties(doip-codec doip-discovery doip-routing doip-diagnostic doip-isotp doip-route doip-pool doip-collector doip-stream doip-registry doip-entity doip-flash doip-session doip-reset doip-integrity doip-precheck doip-policy doip-keyring doip-keyringstore doip-keyringstamp doip-keyringlog doip-activationauth doip-sourceslot doip-slotledger doip-oppermission doip-didpolicy doip-denyledger doip-denymerge doip-denysig doip-denystream doip-denyenvelope doip-auditreport doip-checkpoint doip-watch doip-fleet PROPERTIES LABELS unit)

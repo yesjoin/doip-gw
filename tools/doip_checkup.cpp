@@ -34,6 +34,7 @@
 #include "DenyEnvelope.h"
 #include "DenyLedger.h"
 #include "DenyStream.h"
+#include "FleetReport.h"
 
 using namespace doip;
 
@@ -59,7 +60,11 @@ void usage (const char *me)
         "                      doip-checkup ... --baseline f --save f --quiet 2>>/var/log/checkup.log\n"
         "      --watch N   ：自己每 N 秒跑一遍（隐含 --quiet，M42），Ctrl-C / SIGTERM 干净退出。\n"
         "                    给了 --baseline 没给 --save 时，自动回写同一个文件（不滚动就永远跟最早的自己比）。\n"
-        "                    沉默不代表没跑：基线的秒一直在往前滚，那就是心跳。\n",
+        "                    沉默不代表没跑：基线的秒一直在往前滚，那就是心跳。\n"
+        "      --fleet     ：车队清单（M43）——一行一台车，跑完按「脏度」倒序排。\n"
+        "                    格式：FLEET 1 / T 名字|账|流|信封 / SUM 16hex；某层不给写 -\n"
+        "                    ★ 与 --quiet / --watch / --baseline / --save 互斥：车队基线在下一步，\n"
+        "                      现在假装支持会得到一份「永远全说」的静默，比不支持更糟。\n",
         me);
 }
 
@@ -343,7 +348,7 @@ void sleepInterruptible (long ms)
 
 int main (int argc, char **argv)
 {
-    std::string ledgerPath, streamPath, keyHex, baselinePath, savePath;
+    std::string ledgerPath, streamPath, keyHex, baselinePath, savePath, fleetPath;
     std::vector<std::string> envelopePaths;
     bool quiet     = false;
     long watchSec  = 0;
@@ -358,6 +363,7 @@ int main (int argc, char **argv)
         else if (std::strcmp (a, "--key") == 0 && i + 1 < argc) keyHex = argv[++i];
         else if (std::strcmp (a, "--baseline") == 0 && i + 1 < argc) baselinePath = argv[++i];
         else if (std::strcmp (a, "--save") == 0 && i + 1 < argc) savePath = argv[++i];
+        else if (std::strcmp (a, "--fleet") == 0 && i + 1 < argc) fleetPath = argv[++i];
         else if (std::strcmp (a, "--quiet") == 0) quiet = true;
         else if (std::strcmp (a, "--watch") == 0 && i + 1 < argc)
         {
@@ -396,6 +402,67 @@ int main (int argc, char **argv)
             return 2;
         }
         key = &secret;
+    }
+
+    // ---- 车队模式（M43）----
+    if (!fleetPath.empty ())
+    {
+        // 互斥：车队基线要做的事（逐台对、报哪台变了、新车与消失的车）比"存一份快照"
+        // 复杂得多。现在假装支持，会得到一份"永远全说"的静默 —— 比不支持更糟。
+        if (!baselinePath.empty () || !savePath.empty () || watchSec > 0 || quiet)
+        {
+            std::fprintf (stderr,
+                          "--fleet 暂时不能与 --quiet / --watch / --baseline / --save 一起用：\n"
+                          "  车队基线（哪台车比上次脏了）是下一步的事；现在硬塞会得到一份\n"
+                          "  「永远全说」的静默，比不支持更糟。\n");
+            return 2;
+        }
+
+        std::string text, why;
+        if (!deny::readWholeFile (fleetPath, text, why))
+        {
+            std::fprintf (stderr, "读不到车队清单 %s：%s\n", fleetPath.c_str (), why.c_str ());
+            return 2;
+        }
+        std::vector<audit::FleetRow> rows;
+        if (!audit::fleetParse (text, rows, why))
+        {
+            std::fprintf (stderr, "车队清单有问题（%s）：%s\n", fleetPath.c_str (), why.c_str ());
+            return 2;
+        }
+
+        // 逐台跑：一台读不出来不拖累其他台（跟"逐层不早退"是同一个道理）
+        std::vector<audit::FleetEntry> entries;
+        for (const audit::FleetRow &r : rows)
+        {
+            Ctx fc;
+            fc.ledgerPath = r.ledger;
+            fc.streamPath = r.stream;
+            if (!r.envelope.empty ()) fc.envelopePaths.push_back (r.envelope);
+            fc.key = key;
+
+            Outcome               o = runOnce (fc);
+            audit::FleetEntry     fe;
+            fe.name = r.name;
+            fe.rep  = o.rep;
+            fe.snap = o.snap;
+            entries.push_back (fe);
+        }
+
+        const audit::FleetSummary fs = audit::fleetSummarize (entries);
+        std::printf ("=== 车队巡检：%zu 台车 ===\n", fs.entries.size ());
+        for (std::size_t i = 0; i < fs.entries.size (); ++i)
+        {
+            const audit::FleetEntry &e = fs.entries[i];
+            const char              *mark = e.rep.badCount () > 0     ? "不通过"
+                                            : e.rep.okCount () == 0    ? "没查成"
+                                            : e.rep.warnCount () > 0   ? "资料不全"
+                                                                      : "通过";
+            std::printf ("[%zu/%zu] %-12s %-8s %s\n", i + 1, fs.entries.size (), e.name.c_str (),
+                         mark, audit::fleetLanes (e).c_str ());
+        }
+        std::printf ("--- 结论 ---\n%s\n", fs.headline ().c_str ());
+        return fs.exitCode ();
     }
 
     if (ledgerPath.empty () && streamPath.empty () && envelopePaths.empty ())
