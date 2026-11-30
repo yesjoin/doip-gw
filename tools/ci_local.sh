@@ -20,7 +20,7 @@ step() { printf '\n=== %s ===\n' "$1"; }
 LOG=$(mktemp -d)
 trap 'rm -rf "$LOG"' EXIT
 
-step "1/50 编译器"
+step "1/51 编译器"
 if [ "$CC_NAME" = clang ]; then
     export CC=clang CXX=clang++
     WERROR=0
@@ -35,7 +35,7 @@ if ! command -v "$CXX" > /dev/null 2>&1; then
 fi
 $CXX --version | head -1 | sed 's/^/      /'
 
-step "2/50 配置（干净目录，等价于 CI 全新克隆）"
+step "2/51 配置（干净目录，等价于 CI 全新克隆）"
 rm -rf "$BUILD"
 EXTRA=""
 [ "$WERROR" -eq 1 ] && EXTRA="-DDOIP_WERROR=ON"
@@ -49,7 +49,7 @@ else
     tail -n 15 "$LOG/cfg.log" | sed 's/^/      /'
 fi
 
-step "3/50 构建 -Wall -Wextra -Wpedantic $([ "$WERROR" -eq 1 ] && echo '+ -Werror')"
+step "3/51 构建 -Wall -Wextra -Wpedantic $([ "$WERROR" -eq 1 ] && echo '+ -Werror')"
 if cmake --build "$BUILD" -j"$(nproc)" > "$LOG/build.log" 2>&1; then
     ok "构建成功"
 else
@@ -59,7 +59,7 @@ fi
 W=$(grep -c "warning:" "$LOG/build.log" 2>/dev/null) || W=0
 [ "$W" -eq 0 ] && ok "零编译警告" || echo "[WARN] 有 $W 条编译警告"
 
-step "4/50 自测（ctest）"
+step "4/51 自测（ctest）"
 if (cd "$BUILD" && ctest --output-on-failure > "$LOG/ctest.log" 2>&1); then
     ok "ctest 全绿"
 else
@@ -69,13 +69,13 @@ fi
 echo "      用例明细："
 grep -E "^ *[0-9]+/[0-9]+ Test" "$LOG/ctest.log" | sed 's/^/      /' || true
 
-step "5/50 工具冒烟：十六进制 → 人话"
+step "5/51 工具冒烟：十六进制 → 人话"
 OUT=$("$BUILD/doip-dump" "02 FD 80 01 00 00 00 07 0E 00 00 01 22 F1 90" 2>&1)
 echo "$OUT" | grep -q "0x8001"               && ok "doip-dump 认出 0x8001"          || bad "doip-dump 没认出 0x8001"
 echo "$OUT" | grep -q "ReadDataByIdentifier" && ok "doip-dump 认出 0x22 读 DID 服务" || bad "doip-dump 没认出 0x22"
 echo "$OUT" | grep -q "0x0E00"               && ok "doip-dump 认出源地址 0x0E00"     || bad "doip-dump 没认出源地址"
 
-step "6/50 端到端：实体 + 客户端走真 UDP（loopback，端口 13455）"
+step "6/51 端到端：实体 + 客户端走真 UDP（loopback，端口 13455）"
 "$BUILD/doip-discover" --serve --port 13455 --seconds 3 > "$LOG/serve.log" 2>&1 &
 SRV=$!
 sleep 0.4
@@ -91,7 +91,7 @@ grep -q "回了 1 个应答" "$LOG/serve.log"          && ok "实体侧日志确
 echo "      --- 客户端看到 ---"
 head -4 "$LOG/client.log" | sed 's/^/      /'
 
-step "7/50 端到端：实体 + 客户端走真 TCP（loopback，端口 13456）"
+step "7/51 端到端：实体 + 客户端走真 TCP（loopback，端口 13456）"
 # 心跳周期调到 5000ms：这条用例要的是"能激活、心跳能一问一答"，
 # 不让服务器主动发心跳来抢戏（那条逻辑由 routing-selftest 用 150ms 单独测）。
 "$BUILD/doip-serve" --port 13456 --seconds 4 --idle-ms 5000 > "$LOG/tcpserve.log" 2>&1 &
@@ -112,7 +112,7 @@ grep -q "成功激活 1 次"    "$LOG/tcpserve.log"  && ok "实体侧确认激�
 echo "      --- 客户端看到 ---"
 head -8 "$LOG/tcpclient.log" | sed 's/^/      /'
 
-step "8/50 端到端：真 CAN（vcan0 + 项目一的 ECU）"
+step "8/51 端到端：真 CAN（vcan0 + 项目一的 ECU）"
 # 这一步需要真总线 + 项目一的 uds-demo。CI 的 GitHub runner 上没有，
 # 所以只在装了 CAN 的机器上跑；缺东西就 SKIP，不算红。
 if [ -d /sys/class/net/vcan0 ] && [ -x "$HOME/uds-ecu/build/uds-demo" ]; then
@@ -148,7 +148,7 @@ else
     echo "[SKIP] 没有 vcan0 或没有 ~/uds-ecu/build/uds-demo，跳过真 CAN 这一步"
 fi
 
-step "9/50 第三方客户端对打（python doipclient，5 条验收硬指标）"
+step "9/51 第三方客户端对打（python doipclient，5 条验收硬指标）"
 # 为什么单独拎一步：前面所有测试都是"自己写的东西测自己写的东西"，
 # 这一步换成别人按标准写的客户端，能过才说明符合标准。
 # doipclient 是 pip 包，GitHub runner 上没装 → SKIP，不算红。
@@ -164,7 +164,7 @@ else
     echo "[SKIP] 没装第三方客户端（pip3 install --user doipclient）"
 fi
 
-step "10/50 多 ECU 路由（vcan0 + 两台 ECU + 路由表）"
+step "10/51 多 ECU 路由（vcan0 + 两台 ECU + 路由表）"
 # 这一步要两台 ECU：项目一的 uds-demo（7E0/7E8）+ 本仓库的 stub-ecu（7A0/7A8）。
 # 缺任何一样就 SKIP。
 if [ -d /sys/class/net/vcan0 ] && [ -x "$HOME/uds-ecu/build/uds-demo" ] && [ -x "$BUILD/stub-ecu" ] \
@@ -180,7 +180,7 @@ else
     echo "[SKIP] 缺 vcan0 / uds-demo / stub-ecu / doipclient，跳过路由验收"
 fi
 
-step "11/50 扩展帧（29 位 ID，一条总线上标准帧 + 扩展帧并存）"
+step "11/51 扩展帧（29 位 ID，一条总线上标准帧 + 扩展帧并存）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$HOME/uds-ecu/build/uds-demo" ] && [ -x "$BUILD/stub-ecu" ] \
    && command -v candump >/dev/null 2>&1 && python3 -c 'import doipclient' >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m7_e2e.sh" 13463 > "$LOG/m7.log" 2>&1; then
@@ -194,7 +194,7 @@ else
     echo "[SKIP] 缺 vcan0 / uds-demo / stub-ecu / candump / doipclient，跳过扩展帧验收"
 fi
 
-step "12/50 功能寻址（一条广播 → 多台 ECU 应答，SA 各不相同）"
+step "12/51 功能寻址（一条广播 → 多台 ECU 应答，SA 各不相同）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] \
    && command -v candump >/dev/null 2>&1 && python3 -c 'import doipclient' >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m8_e2e.sh" 13464 > "$LOG/m8.log" 2>&1; then
@@ -208,7 +208,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / candump / doipclient，跳过功能寻址验收"
 fi
 
-step "13/50 CAN FD（同一套 ISO-TP，经典帧 8 字节 vs FD 帧 64 字节）"
+step "13/51 CAN FD（同一套 ISO-TP，经典帧 8 字节 vs FD 帧 64 字节）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] \
    && command -v candump >/dev/null 2>&1 && python3 -c 'import doipclient' >/dev/null 2>&1 \
    && [ "$(cat /sys/class/net/vcan0/mtu 2>/dev/null || echo 0)" -ge 72 ]; then
@@ -223,7 +223,7 @@ else
     echo "[SKIP] 缺 vcan0 / MTU<72 / stub-ecu / candump / doipclient，跳过 CAN FD 验收"
 fi
 
-step "14/50 多 tester 独立通道（一条通道一条队列 + 一条线程）"
+step "14/51 多 tester 独立通道（一条通道一条队列 + 一条线程）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] \
    && command -v candump >/dev/null 2>&1 && python3 -c 'import doipclient' >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m10_e2e.sh" 13466 > "$LOG/m10.log" 2>&1; then
@@ -237,7 +237,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / candump / doipclient，跳过多 tester 验收"
 fi
 
-step "15/50 多响应配对（一条广播，三台 ECU 各答一句，按 SA 归档）"
+step "15/51 多响应配对（一条广播，三台 ECU 各答一句，按 SA 归档）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-client" ] \
    && command -v candump >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m11_e2e.sh" 13467 13468 > "$LOG/m11.log" 2>&1; then
@@ -251,7 +251,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-client / candump，跳过多响应配对验收"
 fi
 
-step "16/50 流式交付（收一条转一条，同一 job 不重发）"
+step "16/51 流式交付（收一条转一条，同一 job 不重发）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-client" ] \
    && command -v candump >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m12_e2e.sh" 13469 13470 > "$LOG/m12.log" 2>&1; then
@@ -265,7 +265,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-client / candump，跳过流式交付验收"
 fi
 
-step "17/50 实体级 tester 地址仲裁（同址 0x03 / 名额 0x01 / 断开即释放）"
+step "17/51 实体级 tester 地址仲裁（同址 0x03 / 名额 0x01 / 断开即释放）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m13_e2e.sh" 13471 > "$LOG/m13.log" 2>&1; then
         ok "地址仲裁：同址冲突被拒、名额满被拒、释放后地址能要回来"
@@ -278,7 +278,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / python3，跳过地址仲裁验收"
 fi
 
-step "18/50 实体状态与电源模式（0x4001/0x4003 只走 UDP，cur 数 socket 不数激活）"
+step "18/51 实体状态与电源模式（0x4001/0x4003 只走 UDP，cur 数 socket 不数激活）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m14_e2e.sh" 13472 > "$LOG/m14.log" 2>&1; then
         ok "实体状态：0x4002 四个字段与实现一致、不合规用法沉默、电源模式跟着配置"
@@ -291,7 +291,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / python3，跳过实体状态验收"
 fi
 
-step "19/50 UDS 刷写链路（0x31 擦除 → 0x34 → 0x36 → 0x37 → 0x31 校验，BSC 跳号/重发/块长）"
+step "19/51 UDS 刷写链路（0x31 擦除 → 0x34 → 0x36 → 0x37 → 0x31 校验，BSC 跳号/重发/块长）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m15_e2e.sh" 13474 > "$LOG/m15.log" 2>&1; then
         ok "刷写链路：状态机的顺序/长度/跳号各有各的码，重发幂等，CRC 对得上"
@@ -304,7 +304,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / python3，跳过刷写链路验收"
 fi
 
-step "20/50 会话门禁（0x10 会话 + 0x27 种子/密钥 + S3 超时 + 错 3 次锁 10 秒）"
+step "20/51 会话门禁（0x10 会话 + 0x27 种子/密钥 + S3 超时 + 错 3 次锁 10 秒）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m16_e2e.sh" 13475 > "$LOG/m16.log" 2>&1; then
         ok "会话门禁：会话不对 0x7F / 没解锁 0x33 / 换会话清锁 / S3 回落 / 错 3 次锁"
@@ -317,7 +317,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / python3，跳过会话门禁验收"
 fi
 
-step "21/50 0x11 复位（硬清镜像 / 软留镜像 / 刷写中途 0x22 / 默认会话也可复位）"
+step "21/51 0x11 复位（硬清镜像 / 软留镜像 / 刷写中途 0x22 / 默认会话也可复位）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m17_e2e.sh" 13477 > "$LOG/m17.log" 2>&1; then
         ok "复位：51 xx 先回后动 / 刷写中途 22 / 软复位留镜像 / 硬复位清镜像"
@@ -329,7 +329,7 @@ if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && command -v python3
 else
     echo "[SKIP] 缺 vcan0 / stub-ecu / python3，跳过复位验收"
 fi
-step "22/50 刷写包完整性（SHA-256 + 清单 v1/v2 + 标签；结构错 NRC / 内容错 01 / 换包被抓）"
+step "22/51 刷写包完整性（SHA-256 + 清单 v1/v2 + 标签；结构错 NRC / 内容错 01 / 换包被抓）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m18_e2e.sh" 13479 > "$LOG/m18.log" 2>&1; then
         ok "完整性：哈希+标签 / 换包被抓 / 结构错 13·31 / 内容错 01 / 空镜像 22"
@@ -342,7 +342,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / python3，跳过完整性验收"
 fi
 
-step "23/50 刷写前置条件（0x22 读身份 / 0x2E 写指纹 / 0x31 01 0203 检查 / 电压不够 0x34 回 22）"
+step "23/51 刷写前置条件（0x22 读身份 / 0x2E 写指纹 / 0x31 01 0203 检查 / 电压不够 0x34 回 22）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m19_e2e.sh" 13481 13482 > "$LOG/m19.log" 2>&1; then
         ok "前置条件：读 F187/F188/F18C/F1A5/F184 / 写指纹拦三道 7F·33·13·31 / 00 与 01 / 11000 mV 回 22"
@@ -355,7 +355,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / python3，跳前置条件验收"
 fi
 
-step "24/50 包与车对不对得上（0x31 01 0204 零件号+版本 / 0x34 要凭证且一次一用 / 版本按数值比）"
+step "24/51 包与车对不对得上（0x31 01 0204 零件号+版本 / 0x34 要凭证且一次一用 / 版本按数值比）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m20_e2e.sh" 13483 13484 > "$LOG/m20.log" 2>&1; then
         ok "兼容性：零件号 01 / 降级 01 / 同版本 00 / 1.10.0 判升级 / 凭证不检查也拒 22 / 擦除与收尾作废凭证"
@@ -368,7 +368,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / python3，跳兼容性验收"
 fi
 
-step "25/50 清单里带身份（0x31 01 0205 只收 v2 / 身份在标签下面改不了 / FF02 包真≠给这台车回 02）"
+step "25/51 清单里带身份（0x31 01 0205 只收 v2 / 身份在标签下面改不了 / FF02 包真≠给这台车回 02）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m21_e2e.sh" 13485 13486 > "$LOG/m21.log" 2>&1; then
         ok "身份：v1 拒 31 / 长度 13 / 版本不配对 31 / 标签不符 31 / 身份不符 01 / 旧凭证 22 / FF02 00与02 / 无镜像也能预检"
@@ -381,7 +381,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / python3，跳清单身份验收"
 fi
 
-step "26/50 钥匙表（0x22 F1B0 读表 / 0206 装钥匙 / 0207 退役·吊销 / 退役照验·吊销拒收且终态）"
+step "26/51 钥匙表（0x22 F1B0 读表 / 0206 装钥匙 / 0207 退役·吊销 / 退役照验·吊销拒收且终态）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m22_e2e.sh" 13487 13488 > "$LOG/m22.log" 2>&1; then
         ok "钥匙：读表 / 装 3 / 不许覆盖 01 / 退役照验 00 / 吊销拒收 31 / 终态 01 / 复位后装钥匙 7F 而读表照读"
@@ -394,7 +394,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / python3，跳钥匙表验收"
 fi
 
-step "27/50 钥匙表落盘（重启后吊销还在 / 坏文件不猜回默认 / 半截表不许再写 / 重建要人说话）"
+step "27/51 钥匙表落盘（重启后吊销还在 / 坏文件不猜回默认 / 半截表不许再写 / 重建要人说话）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m23_e2e.sh" 13489 13490 > "$LOG/m23.log" 2>&1; then
         ok "落盘：首启建表 / 装 3 号 / 吊销 1 号 / 重启仍是 02 / 1 号包被拒 / 坏文件表空且装钥匙 22 / --reset 后回默认"
@@ -406,7 +406,7 @@ if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && command -v python3
 else
     echo "[SKIP] 缺 vcan0 / stub-ecu / python3，跳钥匙表落盘验收"
 fi
-step "28/50 车队钥匙清单（广播只能投票 / 搬数据要逐台 / 核对靠摘要 / 部分成功要点名）"
+step "28/51 车队钥匙清单（广播只能投票 / 搬数据要逐台 / 核对靠摘要 / 部分成功要点名）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m24_e2e.sh" 13491 13492 > "$LOG/m24.log" 2>&1; then
         ok "车队：广播摘要 3 台一致 / 广播装钥匙被拒 0x04 / 020A 表决 / 逐台 0206 装 / 退役即分叉 / 一起吊销 3-1-1-1 / 坏表 2 成 1 拒并点名 0006"
@@ -419,7 +419,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / python3，跳车队钥匙清单验收"
 fi
 
-step "29/50 清单指纹与世代（0x22 F1B2 抓假一致 / 世代活过重启 / 内容回原样但历史不同 / 写新读旧）"
+step "29/51 清单指纹与世代（0x22 F1B2 抓假一致 / 世代活过重启 / 内容回原样但历史不同 / 写新读旧）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m25_e2e.sh" 13494 13495 > "$LOG/m25.log" 2>&1; then
         ok "指纹：摘要 4/4 三台一样但指纹点出 0006 / 世代 2 活过重启 / 退役再回原样指纹复原而世代到 4 / v1 旧文件读成 0 且指纹不变"
@@ -432,7 +432,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / python3，跳清单指纹与世代验收"
 fi
 
-step "30/50 变更流水（出厂「没有变更」说得出口 / 六件事记全 / 广播与逐台分得开 / 时间不骗人）"
+step "30/51 变更流水（出厂「没有变更」说得出口 / 六件事记全 / 广播与逐台分得开 / 时间不骗人）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m26_e2e.sh" 13496 13497 > "$LOG/m26.log" 2>&1; then
         ok "流水：F1B3 出厂 0 条 / 装一把记世代 1 / 广播退役通道 02 / 复活动作 03 / 重启后新账第 2 次上电而旧账仍第 1 次 / 降级 v2 流水空且横幅喊出来"
@@ -445,7 +445,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / python3，跳变更流水验收"
 fi
 
-step "31/50 路由激活凭据（不开票一点不变 / 对的进 / 没票挡 / 别人的票挡 / 拒了真拒）"
+step "31/51 路由激活凭据（不开票一点不变 / 对的进 / 没票挡 / 别人的票挡 / 拒了真拒）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m27_e2e.sh" 13498 13499 > "$LOG/m27.log" 2>&1; then
         ok "凭据：不开票时 11/7 字节激活与 UDS 全不变 / 开票后对的进 0x10、没票与借用他票与 7 字节变体全 0x04 / 被挡的连接发诊断得负应答"
@@ -458,7 +458,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / python3，跳路由激活凭据验收"
 fi
 
-step "32/50 源地址位子（29 位 ID 最低字节写 0xF1/F2 / ECU 记「谁」/ 11 位只能记 00 / 关掉就分不开）"
+step "32/51 源地址位子（29 位 ID 最低字节写 0xF1/F2 / ECU 记「谁」/ 11 位只能记 00 / 关掉就分不开）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m28_e2e.sh" 13500 13501 > "$LOG/m28.log" 2>&1; then
         ok "位子：开 --stamp-sa 两台在 ECU 账上分得开（F2/F1）/ 11 位那台只记 00 / 落盘 v4 的 L 行 38 字符 / 关掉对照两台同值 F1"
@@ -471,7 +471,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / python3，跳源地址位子验收"
 fi
 
-step "33/50 位子账与对账（租约落盘 / 对账还原 SA / 撞位子报歧义且 --strict 判红 / 缺账只说查不到）"
+step "33/51 位子账与对账（租约落盘 / 对账还原 SA / 撞位子报歧义且 --strict 判红 / 缺账只说查不到）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-audit" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m29_e2e.sh" 13502 13503 > "$LOG/m29.log" 2>&1; then
         ok "位子账：两笔唯一还原 0x0E01/0x0E00 / 同一个位子先后两台 → 歧义 + 候选且 --strict 退出 2 / 不给账只说查不到 / 没开改写写空账并说明"
@@ -484,7 +484,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-audit / python3，跳位子账验收"
 fi
 
-step "34/50 诊断防火墙（读 < 写 < 刷写三档 / 越权替 ECU 回 7F <SID> 33 / 不转发 / 关掉就回到只做传输）"
+step "34/51 诊断防火墙（读 < 写 < 刷写三档 / 越权替 ECU 回 7F <SID> 33 / 不转发 / 关掉就回到只做传输）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m30_e2e.sh" 13504 13505 > "$LOG/m30.log" 2>&1; then
         ok "诊断防火墙：读档写不了 / 写档刷不了 / 刷写档穿得过去（33 变 22）/ 对照腿没有 33 / 默认档兜底"
@@ -497,7 +497,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / python3，跳诊断防火墙验收"
 fi
 
-step "35/50 DID 白名单（读什么也分档 / 公开·受限·锁死落到读·写·刷写 / 0x19 不碰 / 默认级别可配）"
+step "35/51 DID 白名单（读什么也分档 / 公开·受限·锁死落到读·写·刷写 / 0x19 不碰 / 默认级别可配）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m31_e2e.sh" 13506 13507 > "$LOG/m31.log" 2>&1; then
         ok "DID 白名单：读档读 VIN 通、读指纹·钥匙表·没登记的 33 / 写档读指纹通、读钥匙表仍 33 / 刷写档全通 / 对照腿一条 33 都没有 / 默认公开只放宽没登记的"
@@ -510,7 +510,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / python3，跳 DID 白名单验收"
 fi
 
-step "36/50 响应方向也按 DID 过滤（62 <DID> 出来的数据也分档 / 请求侧故意不开时响应侧兜住 / 7F·50·71 不碰 / 独立开关可对照）"
+step "36/51 响应方向也按 DID 过滤（62 <DID> 出来的数据也分档 / 请求侧故意不开时响应侧兜住 / 7F·50·71 不碰 / 独立开关可对照）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m32_e2e.sh" 13508 13509 > "$LOG/m32.log" 2>&1; then
         ok "响应方向过滤：读档收公开 DID 放行、收受限·锁死 DID 超时 / 写档收受限放行、刷写档收锁死放行 / 对照腿锁死数据原样流出 / 两条腿都开时请求侧先挡 7F 22 33"
@@ -523,7 +523,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / python3，跳响应方向过滤验收"
 fi
 
-step "37/50 越权账（挡回聚合落盘 / 同一组只累加次数 / 次数是十进制 12 不是 18 / doip-deny 按人按物统计 / 坏账判红 / 空账给结论）"
+step "37/51 越权账（挡回聚合落盘 / 同一组只累加次数 / 次数是十进制 12 不是 18 / doip-deny 按人按物统计 / 坏账判红 / 空账给结论）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-deny" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m33_e2e.sh" 13510 13511 > "$LOG/m33.log" 2>&1; then
         ok "越权账：读档连撞 12 次合成一条 ×12（十进制）/ 三种原因分别落账 / 退账点名最常被试探 / doip-deny 按 SA·按对象·明细 / 改一位退出 1 / 空账退出 0"
@@ -536,7 +536,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-deny / python3，跳越权账验收"
 fi
 
-step "38/50 多份账合并（跨份累加 / 每份分布 5/3/0 / 只并计数不并秒 / 一份坏就整次不给 / 与单份开关互斥）"
+step "38/51 多份账合并（跨份累加 / 每份分布 5/3/0 / 只并计数不并秒 / 一份坏就整次不给 / 与单份开关互斥）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-deny" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m34_e2e.sh" 13512 13513 > "$LOG/m34.log" 2>&1; then
         ok "多份账合并：三次运行三份账 / 合计 10 次 2 组 / 每份分布 5/3/0 与 0/0/2 / 换顺序总和不变 / 一份坏退出 1 / 两个开关互斥退出 2"
@@ -549,7 +549,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-deny / python3，跳多份账合并验收"
 fi
 
-step "39/50 越权账签名（DOIPDENY 2 / SIG 32hex / 改一位重算 SUM 也验不过 / 不给 key 只标未验证 / 合并验签）"
+step "39/51 越权账签名（DOIPDENY 2 / SIG 32hex / 改一位重算 SUM 也验不过 / 不给 key 只标未验证 / 合并验签）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-deny" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m35_e2e.sh" 13514 13515 > "$LOG/m35.log" 2>&1; then
         ok "越权账签名：账头 DOIPDENY 2 / SIG 32 位 / 错 key 判坏退 1 / 改一位重算 SUM 仍判坏 / 不给 key 只标未验证 / 合并 2/3 份带签名全验 / 混进改过的份整次不给"
@@ -562,7 +562,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-deny / python3，跳越权账签名验收"
 fi
 
-step "40/50 流式越权账（一条一行 / 序号连续 / 每行 MAC / 删行留空档 / 尾部半行只最后一行 / kill -9 后账还在）"
+step "40/51 流式越权账（一条一行 / 序号连续 / 每行 MAC / 删行留空档 / 尾部半行只最后一行 / kill -9 后账还在）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-deny" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m36_e2e.sh" 13516 13517 > "$LOG/m36.log" 2>&1; then
         ok "流式账：头行 DOIPSTREAM 1 / 每条 69 字符 / 序号 1–6 连续 / 每行 MAC 全过 / 删中间行·删首行·复制·改一位各自判坏 / 尾部半行只忽略最后一行 / kill -9 后已写的 4 条仍在且验得过 / 与 --ledger 互斥退 2 / 缺密钥拒开退 2"
@@ -575,7 +575,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-deny / python3，跳流式账验收"
 fi
 
-step "41/50 心跳与收尾（H 每 N 秒一行 / Z 收尾带总行数 / 无 Z 报片段 / 删 H 判坏 / 改 total 判坏 / kill -9 无 Z / 心跳关对照腿）"
+step "41/51 心跳与收尾（H 每 N 秒一行 / Z 收尾带总行数 / 无 Z 报片段 / 删 H 判坏 / 改 total 判坏 / kill -9 无 Z / 心跳关对照腿）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-deny" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m37_e2e.sh" 13518 13519 > "$LOG/m37.log" 2>&1; then
         ok "心跳与收尾：撞 12 次（序号撑过 10）/ S 69·H 50·Z 57 各自定长 / Z 是最后一行 / 收尾「正常」/ 删 Z 只当片段 / 删 H 判坏 / Z 后加行判坏 / 改 total 撞 MAC / 砍尾只算半行 / kill -9 有 H 无 Z / --deny-heartbeat 0 无 H 但收尾仍正常 / 越界退 2"
@@ -588,7 +588,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-deny / python3，跳心跳与收尾验收"
 fi
 
-step "42/50 账的信封（E 行 116 定长 / 删 Z 判「少了 1 行」/ 伪造 Z 撞行 MAC / 只改换行摘要有差 / 改信封撞信封 MAC / 换 key 判坏 / kill -9 无 Z 就不写信封 / 缺账缺密钥退 2）"
+step "42/51 账的信封（E 行 116 定长 / 删 Z 判「少了 1 行」/ 伪造 Z 撞行 MAC / 只改换行摘要有差 / 改信封撞信封 MAC / 换 key 判坏 / kill -9 无 Z 就不写信封 / 缺账缺密钥退 2）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-deny" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m38_e2e.sh" 13520 13521 > "$LOG/m38.log" 2>&1; then
         ok "账的信封：网关收尾后写一行 E / 三项逐项对上 / 删 Z 说清少了 1 行 / 伪造 Z 先撞行 MAC / 只改换行只有摘要抓得住 / 改信封撞信封 MAC / 换 key 判坏 / 截断判坏 / kill -9 两头都空 / 不给信封只说「没给」/ 缺 --deny-stream 与缺 --deny-sign-key 各自退 2"
@@ -601,7 +601,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-deny / python3，跳信封验收"
 fi
 
-step "43/50 信封的多处锚（同一份写两处逐字节相同 / 两处一致 / 一处被改撞信封 MAC / 一处换成别的账 → 锚不一致 / 少一处锚 / 账被改 → 两处都不符 / kill -9 两处都没有）"
+step "43/51 信封的多处锚（同一份写两处逐字节相同 / 两处一致 / 一处被改撞信封 MAC / 一处换成别的账 → 锚不一致 / 少一处锚 / 账被改 → 两处都不符 / kill -9 两处都没有）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-deny" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m39_e2e.sh" 13522 13523 > "$LOG/m39.log" 2>&1; then
         ok "多处锚：--deny-envelope 可重复给、同一份写多份 / 两处逐字节相同 / 两处都对上 / 单锚行为不变 / 一处被改撞信封 MAC 并指明路径 / 一处换成别的账 → 「多处锚不一致」（与「每一处都对不上」分得开）/ 世界少一处锚退 1 / 账被改两处都不符 / kill -9 两处都没有 / 三处锚 / 缺账缺密钥退 2 / 错 key 退 1"
@@ -614,7 +614,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-deny / python3，跳多处锚验收"
 fi
 
-step "44/50 巡检（一次巡检一个结论：三层全绿退 0 / 一层坏不早退 / 资料不全与不通过文案分开 / 锚不一致判不通过 / 不给 key 两层资料不全 / 一层没给退 2 / 错 key 判不通过 / 有信封没账）"
+step "44/51 巡检（一次巡检一个结论：三层全绿退 0 / 一层坏不早退 / 资料不全与不通过文案分开 / 锚不一致判不通过 / 不给 key 两层资料不全 / 一层没给退 2 / 错 key 判不通过 / 有信封没账）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-deny" ] && [ -x "$BUILD/doip-checkup" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m40_e2e.sh" 13524 > "$LOG/m40.log" 2>&1; then
         ok "巡检：三层全绿退 0 且敢说「没发现问题」/ 流式账没收尾只判「资料不全」不动「不通过」/ 越权账那层照样查（不早退）/ 锚不一致判「不通过」/ 不给 key 两层「资料不全」且明说不是篡改 / 一层没给退 2 / 只给一层退 0 且另两层标「未提供」/ 错 key 判「不通过」/ --key 非 64 位退 2 / 有信封没账退 1"
@@ -627,7 +627,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-deny / doip-checkup / python3，跳巡检验收"
 fi
 
-step "45/50 巡检基线（对着上次看：不给不废话 / --save 写三行便条 / 同一批材料报没变化 / 改条件只报数字变化且无评语 / 一条命令滚动基线 / 基线截断或不在只提示不改退出码 / 写不出也照样出结论）"
+step "45/51 巡检基线（对着上次看：不给不废话 / --save 写三行便条 / 同一批材料报没变化 / 改条件只报数字变化且无评语 / 一条命令滚动基线 / 基线截断或不在只提示不改退出码 / 写不出也照样出结论）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-checkup" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m41_e2e.sh" 13526 > "$LOG/m41.log" 2>&1; then
         ok "巡检基线：没有基线参数时与 M40 一致且不提「对比上次」/ 基线三行含 CHECKPOINT 1 与 16 位 SUM / 同一批材料两次比报「没有变化」/ 挡回次数写成「旧 → 新（少了 N）」/ 输出里没有变好变坏这类评语 / --baseline 旧 --save 新 一条命令滚动 / 基线截断或不存在只提示、退出码不受影响 / 基线写不出也说清写失败"
@@ -640,7 +640,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-checkup / python3，跳巡检基线验收"
 fi
 
-step "46/50 巡检自己跑（沉默只在没变化时出现 / 沉默也留心跳 / 只有数字变了只给摘要 / 结论变了才全说 / 便条写不出去必须出声 / --watch 能被打断且退 0 / --watch 参数越界退 2）"
+step "46/51 巡检自己跑（沉默只在没变化时出现 / 沉默也留心跳 / 只有数字变了只给摘要 / 结论变了才全说 / 便条写不出去必须出声 / --watch 能被打断且退 0 / --watch 参数越界退 2）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-checkup" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m42_e2e.sh" 13528 > "$LOG/m42.log" 2>&1; then
         ok "巡检自己跑：不给 --quiet 时与 M41 逐字一致 / 没变化时 stdout 一个字节都没有但基线照滚（心跳）/ 只有数字变了只给摘要不重播三层 / 结论变了才全说 / 便条写不出去哪怕没变化也全说 / --watch 启动行说清间隔并点明沉默≠没跑 / SIGTERM 后干净退出且退 0 / --watch 0、非数字、超一周都退 2"
@@ -653,7 +653,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-checkup / python3，跳巡检自跑验收"
 fi
 
-step "47/50 车队巡检（一份清单多台车 / 最脏的排第一 / 结论点名先看哪台 / 一层看三层 / 一台坏不拖累其他台 / 三层都没给的不算通过 / 清单坏了退 2 / 静默参数已能配合）"
+step "47/51 车队巡检（一份清单多台车 / 最脏的排第一 / 结论点名先看哪台 / 一层看三层 / 一台坏不拖累其他台 / 三层都没给的不算通过 / 清单坏了退 2 / 静默参数已能配合）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-checkup" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m43_e2e.sh" 13532 > "$LOG/m43.log" 2>&1; then
         ok "车队巡检：三台车最脏的排第一且结论点名 / 全好退 0 / 版本行错、改 T 行不改 SUM、名字重复、空清单、文件不存在都退 2 / 一台账读不出来另外两台照样判通过（不早退）/ 三层都写 - 的车标「没查成」且退 1 / 静默参数从互斥变成能配合"
@@ -666,7 +666,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-checkup / python3，跳车队巡检验收"
 fi
 
-step "48/50 车队基线（哪台车比上次脏了 / 逐台比只报变了的车 / 新车出现与车消失单独报 / 整队没变整体沉默 / 只有数字变只给摘要 / 便条坏了不改退出码 / --watch 循环沉默也留心跳）"
+step "48/51 车队基线（哪台车比上次脏了 / 逐台比只报变了的车 / 新车出现与车消失单独报 / 整队没变整体沉默 / 只有数字变只给摘要 / 便条坏了不改退出码 / --watch 循环沉默也留心跳）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-checkup" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m44_e2e.sh" 13538 > "$LOG/m44.log" 2>&1; then
         ok "车队基线：第一趟全说并把便条写出来 / 一样的第二趟整队沉默但便条的秒在滚 / 只有数字变只报摘要不重播清单 / 某台层状态变才全说 / 新车报「第一次出现」/ 车没了报「这次清单里没有了」/ 便条坏了全说但不改退出码 / --watch 2 第二趟沉默且 SIGTERM 退 0"
@@ -679,7 +679,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-checkup / python3，跳车队基线验收"
 fi
 
-step "50/50 巡检历史（追加式流水不覆盖 / 每行自带校验、坏行只丢那一行 / 序号缺号报「删过行」/ 连续 N 次不通过 / 恢复与断档 / 连续通过不占行 / 写不进去强制全说）"
+step "50/51 巡检历史（追加式流水不覆盖 / 每行自带校验、坏行只丢那一行 / 序号缺号报「删过行」/ 连续 N 次不通过 / 恢复与断档 / 连续通过不占行 / 写不进去强制全说）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-checkup" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m45_e2e.sh" 13548 > "$LOG/m45.log" 2>&1; then
         ok "巡检历史：第一次跑只有这一次 / 一样的第二趟不说 / 预置两次不通过 + 这次真的不通过 → 连续 3 次不通过 / 上次不通过这次通过 → 说得出来 / 序号缺号报删过行 / 坏行只丢那一行 / --runs 不给 --fleet 或配 --watch 退 2 / 历史写不进去强制全说但退出码不改"
@@ -692,7 +692,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-checkup / python3，跳巡检历史验收"
 fi
 
-step "50/50 稳不稳（抖动：坏成两段且有来回才算 / 一段故障修好了不算 / 只坏一次不算 / 连续坏归「连着看」/ 「不在」跳过不误判 / 窗口外的旧账不追 / 坏得多的排前面）"
+step "51/51 稳不稳（抖动：坏成两段且有来回才算 / 一段故障修好了不算 / 只坏一次不算 / 连续坏归「连着看」/ 「不在」跳过不误判 / 窗口外的旧账不追 / 坏得多的排前面）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-checkup" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m46_e2e.sh" 13558 > "$LOG/m46.log" 2>&1; then
         ok "稳不稳：脏净脏净认得出「时好时坏」并说清坏几次、分几段 / 连续坏三段不打这一段（归「连着看」）/ 净脏脏净是一段故障修好了不报 / 只坏一次不报 / 「不在」跳过不把连续坏误报成抖动 / 最早两次脏出了窗口就不追 / 两台都抖时坏得多的先出来"
@@ -703,6 +703,19 @@ if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-
     grep -E "^通过 " "$LOG/m46.log" | sed 's/^/      /' || true
 else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-checkup / python3，跳抖动验收"
+fi
+
+step "51/51 这几天（趋势条：一格一次由旧到新 / 柱高按严重度 通过▁ 未提供▃ 资料不全▅ 不通过█ / 「不在」画成 · 但照样占一格 / 只画有问题的车、整队全绿整段不打 / 窗口固定 14 格不补空 / 排「稳不稳」之后）"
+if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-checkup" ] && command -v python3 >/dev/null 2>&1; then
+    if bash "$(dirname "$0")/m47_e2e.sh" 13560 > "$LOG/m47.log" 2>&1; then
+        ok "趋势条：段标题写明方向 / 历史 4 次 + 这次 = 5 格且不通过画在最高一档 / 干净的车不画、整队全绿整段不打 / 「不在」占一格但画成 · / 坏得多的排前面 / 15 次历史也只画 14 格 / 排在「稳不稳」之后"
+    else
+        bad "趋势条端到端失败"
+        tail -n 40 "$LOG/m47.log" | sed 's/^/      /'
+    fi
+    grep -E "^通过 " "$LOG/m47.log" | sed 's/^/      /' || true
+else
+    echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-checkup / python3，跳趋势条验收"
 fi
 
 echo ""

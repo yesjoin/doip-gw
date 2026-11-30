@@ -39,6 +39,7 @@
 #include "FleetBaseline.h"
 #include "CheckRuns.h"
 #include "FlapWatch.h"
+#include "TrendStrip.h"
 
 using namespace doip;
 
@@ -709,6 +710,26 @@ int main (int argc, char **argv)
                                              f.name.c_str (), f.seen, f.dirty, f.bouts);
                             std::printf ("  （一段 = 一次连续的不干净；分成多段 = 中间好过。"
                                          "连着坏一段归上面「连着看」）\n");
+                        }
+
+                        // ---- 这几天（M47）：换个画法，看走势 ----
+                        // 前两段是词，这一段是图。只画不评，刻度写在自己那行里。
+                        const std::vector<audit::Trend> strips =
+                            audit::trendCars (runsLog, names);
+                        if (!strips.empty ())
+                        {
+                            std::printf ("--- 这几天（最近 %zu 次，一格一次，"
+                                         "从左到右由旧到新）---\n",
+                                         audit::kTrendWindow);
+                            for (const audit::Trend &t : strips)
+                            {
+                                std::printf ("  · %s  ", t.name.c_str ());
+                                for (int c : t.cells)
+                                    std::printf ("%s", audit::trendGlyph (c));
+                                std::printf ("\n");
+                            }
+                            std::printf ("  （▁ 通过　▃ 未提供　▅ 资料不全　█ 不通过"
+                                         "　· 那次没查它）\n");
                         }
                     }
                 }
