@@ -213,6 +213,10 @@ target_include_directories(flapwatch-selftest PRIVATE include)
 add_executable(trendstrip-selftest tests/trendstrip_selftest.cpp)
 target_include_directories(trendstrip-selftest PRIVATE include)
 
+# M48：两份记录对得上吗（纯逻辑）
+add_executable(recordsagree-selftest tests/recordsagree_selftest.cpp)
+target_include_directories(recordsagree-selftest PRIVATE include)
+
 # ---- 工具 ----
 add_executable(doip-dump tools/doip_dump.cpp)
 target_link_libraries(doip-dump PRIVATE doip-codec)
@@ -291,4 +295,5 @@ add_test(NAME doip-fleetbase COMMAND fleetbaseline-selftest)
 add_test(NAME doip-runs COMMAND checkruns-selftest)
 add_test(NAME doip-flap COMMAND flapwatch-selftest)
 add_test(NAME doip-trend COMMAND trendstrip-selftest)
-set_tests_properties(doip-codec doip-discovery doip-routing doip-diagnostic doip-isotp doip-route doip-pool doip-collector doip-stream doip-registry doip-entity doip-flash doip-session doip-reset doip-integrity doip-precheck doip-policy doip-keyring doip-keyringstore doip-keyringstamp doip-keyringlog doip-activationauth doip-sourceslot doip-slotledger doip-oppermission doip-didpolicy doip-denyledger doip-denymerge doip-denysig doip-denystream doip-denyenvelope doip-auditreport doip-checkpoint doip-watch doip-fleet doip-fleetbase doip-runs doip-flap doip-trend PROPERTIES LABELS unit)
+add_test(NAME doip-records COMMAND recordsagree-selftest)
+set_tests_properties(doip-codec doip-discovery doip-routing doip-diagnostic doip-isotp doip-route doip-pool doip-collector doip-stream doip-registry doip-entity doip-flash doip-session doip-reset doip-integrity doip-precheck doip-policy doip-keyring doip-keyringstore doip-keyringstamp doip-keyringlog doip-activationauth doip-sourceslot doip-slotledger doip-oppermission doip-didpolicy doip-denyledger doip-denymerge doip-denysig doip-denystream doip-denyenvelope doip-auditreport doip-checkpoint doip-watch doip-fleet doip-fleetbase doip-runs doip-flap doip-trend doip-records PROPERTIES LABELS unit)

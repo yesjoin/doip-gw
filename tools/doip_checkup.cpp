@@ -40,6 +40,7 @@
 #include "CheckRuns.h"
 #include "FlapWatch.h"
 #include "TrendStrip.h"
+#include "RecordsAgree.h"
 
 using namespace doip;
 
@@ -537,6 +538,7 @@ int main (int argc, char **argv)
             bool          runsExist = false;
             std::string   runsWhy;
             audit::RunLog runsLog;
+            audit::RecordAgree recCheck;   // M48：两份记录的自洽校验（没有第二份就保持空）
             if (!runsPath.empty ())
             {
                 if (!audit::runLoad (runsPath, runsLog, runsExist, runsWhy))
@@ -545,6 +547,12 @@ int main (int argc, char **argv)
                 }
                 else
                 {
+                    // ---- 两份记录对得上吗（M48）：必须在 append 之前比 ----
+                    // 此刻 runsLog 的最后一行还是「上一趟」，与便条指的是同一趟；
+                    // append 之后再比就成了「这次 vs 上次」，永远不等。
+                    if (hasBefore && beforeOk)
+                        recCheck = audit::checkRecords (before, runsLog);
+
                     audit::RunEntry re;
                     audit::runNextSeq (runsLog, re.seq);
                     re.sec = static_cast<std::uint32_t> (deny::nowSec ());
@@ -635,6 +643,28 @@ int main (int argc, char **argv)
                         }
                         std::printf ("  （只报变化，不替人判断「这是变好还是变坏」）\n");
                     }
+                }
+
+                // ---- 两份记录（M48）：便条 vs 历史最后一行 ----
+                // 放在所有解读之前：底子对不上，后面「连续几次」「分几段」都不可信。
+                // 只有矛盾时出声 —— 一致是默认，说它只是噪音（M42 起的口径）。
+                if (say.speak == audit::Speak::Full && !recCheck.ok ())
+                {
+                    std::printf ("--- 两份记录（便条 vs 历史最后一行）---\n");
+                    for (const audit::RecordGap &g : recCheck.items)
+                    {
+                        if (g.kind == 0)
+                            std::printf ("  · %s：便条写 %s，历史写 %s —— 同一趟的两个样子\n",
+                                         g.name.c_str (), g.inCheck.c_str (), g.inRuns.c_str ());
+                        else if (g.kind == 1)
+                            std::printf ("  · %s：便条里有（%s），历史最后一次没记这台\n",
+                                         g.name.c_str (), g.inCheck.c_str ());
+                        else
+                            std::printf ("  · %s：历史最后一次有（%s），便条里没有这台\n",
+                                         g.name.c_str (), g.inRuns.c_str ());
+                    }
+                    std::printf ("  （便条和历史本该记同一趟；对不上说明有一次没写进去，或被手改过。"
+                                 "这次照常出结论）\n");
                 }
 
                 // ---- 连着看（M45）：只在全说时打 ----
