@@ -20,13 +20,17 @@
 //   1 有"不通过"或"资料不全"
 //   2 一层都没给
 // ============================================================================
+#include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <vector>
 #include "ActivationAuth.h"
 #include "AuditReport.h"
 #include "CheckpointBaseline.h"
+#include "WatchDecision.h"
 #include "DenyEnvelope.h"
 #include "DenyLedger.h"
 #include "DenyStream.h"
@@ -48,7 +52,14 @@ void usage (const char *me)
         "      --key       ：验签密钥；不给就只报「未验证」，不判坏\n"
         "      --baseline  ：上次的快照（M41）。给了就对比「变了什么」——\n"
         "                    只报变化，不报变好变坏；基线坏了也不影响退出码（它是便条，不是证据）\n"
-        "      --save      ：把这次的结果写成快照，下次用 --baseline 读\n",
+        "      --save      ：把这次的结果写成快照，下次用 --baseline 读\n"
+        "      --quiet     ：按判据决定说多少（M42）。没变化就一行不打；只有数字变了\n"
+        "                    只说「哪多了哪少了」；结论变了 / 第一次跑 / 便条坏了才全说。\n"
+        "                    退出码不受影响（沉默也是 0）。给 cron 用：\n"
+        "                      doip-checkup ... --baseline f --save f --quiet 2>>/var/log/checkup.log\n"
+        "      --watch N   ：自己每 N 秒跑一遍（隐含 --quiet，M42），Ctrl-C / SIGTERM 干净退出。\n"
+        "                    给了 --baseline 没给 --save 时，自动回写同一个文件（不滚动就永远跟最早的自己比）。\n"
+        "                    沉默不代表没跑：基线的秒一直在往前滚，那就是心跳。\n",
         me);
 }
 
@@ -185,12 +196,157 @@ void auditEnvelopes (const std::vector<std::string> &paths, const auth::Secret *
     }
 }
 
+struct Ctx
+{
+    std::string              ledgerPath;
+    std::string              streamPath;
+    std::vector<std::string> envelopePaths;
+    const auth::Secret      *key = nullptr;
+};
+
+struct Outcome
+{
+    audit::Report   rep;
+    audit::Snapshot snap;   // M41：这一趟的可比较数字
+};
+
+// 跑一趟：三层核完、组好快照。**只算不打** ——
+// 因为 M42 要先知道"便条写出去没有"才能决定说多少，打印必须挪到后面。
+Outcome runOnce (const Ctx &c)
+{
+    Outcome o;
+    // ★ 逐层不早退：第一层坏了，也要把后面两层核完 ——
+    //   巡检要一次看清全貌，不然下一次重跑还是只看到第一层。
+    if (!c.ledgerPath.empty ()) auditLedger (c.ledgerPath, c.key, o.rep, o.snap);
+    else o.rep.add ("越权账", audit::LayerState::Skipped, "这次没给 --deny-ledger");
+    if (!c.streamPath.empty ()) auditStream (c.streamPath, c.key, o.rep, o.snap);
+    else o.rep.add ("流式账", audit::LayerState::Skipped, "这次没给 --stream");
+    if (!c.envelopePaths.empty ())
+        auditEnvelopes (c.envelopePaths, c.key, c.streamPath, o.rep, o.snap);
+    else o.rep.add ("信封", audit::LayerState::Skipped, "这次没给 --envelope");
+    o.snap.sec = deny::nowSec ();
+
+    // 层状态写进快照：与 report 用的是同一份判定（不另算一遍，免得两处打架）。
+    for (const audit::Layer &l : o.rep.layers)
+    {
+        if (l.name == "越权账") o.snap.ledgerState = static_cast<int> (l.state);
+        else if (l.name == "流式账") o.snap.streamState = static_cast<int> (l.state);
+        else if (l.name.compare (0, 6, "信封") == 0) o.snap.envState = static_cast<int> (l.state);
+    }
+    return o;
+}
+
+// 对比那一段（M41 的格式，一个字不改）
+void printCompare (const std::string &baselinePath, const audit::Snapshot &before,
+                   const audit::Snapshot &now)
+{
+    std::printf ("--- 对比上次（%s，第 %u 秒那次）---\n", baselinePath.c_str (),
+                 static_cast<unsigned> (before.sec));
+    const std::vector<std::string> ch = audit::describeChanges (before, now);
+    if (ch.empty ())
+        std::printf ("和上次比没有变化（数字一模一样——真没变，还是只换了账没换场景？）\n");
+    else
+        for (const std::string &line : ch)
+            std::printf ("  · %s\n", line.c_str ());
+    std::printf ("  （只报变化，不替人判断「这是变好还是变坏」）\n");
+}
+
+struct PrintOpts
+{
+    std::string baselinePath;   // 空 = 不比对
+    std::string savePath;       // 空 = 不写
+    bool        savedOk  = true;
+    std::string saveWhy;
+    bool        hasBefore = false;
+    audit::Snapshot before;
+    bool        beforeOk = true;
+    std::string beforeWhy;
+};
+
+// 按 speak 决定打多少。Full 分支必须与 M41 的输出**逐字相同** —— 老脚本与老断言都靠它。
+void printOutcome (const Outcome &o, const PrintOpts &p, audit::Speak speak)
+{
+    const int rc = o.rep.exitCode ();
+
+    if (speak == audit::Speak::Silence) return;
+
+    if (speak == audit::Speak::Summary)
+    {
+        // 只有数字变了：不重播三层清单，只给人"哪多了哪少了"+ 一句结论没变。
+        std::printf ("=== doip-checkup：只有数字变了 ===\n");
+        if (p.hasBefore && p.beforeOk)
+            printCompare (p.baselinePath, p.before, o.snap);
+        std::printf ("--- 结论（未变）---\n%s\n", o.rep.headline ().c_str ());
+        return;
+    }
+
+    std::printf ("=== doip-checkup：%zu 层巡检 ===\n", o.rep.layers.size ());
+    for (std::size_t i = 0; i < o.rep.layers.size (); ++i)
+    {
+        const audit::Layer &l = o.rep.layers[i];
+        std::printf ("[%zu/%zu] %-14s %-8s %s\n", i + 1, o.rep.layers.size (), l.name.c_str (),
+                     audit::stateName (l.state), l.detail.c_str ());
+    }
+
+    // ★ M41：基线对比。基线是**便条**不是证据 ——
+    //   读不出来（文件不在 / 被改坏）只报一句，**不影响退出码**：
+    //   退出码回答的是"这批材料能不能下结论"，跟"上次记了什么"是两个问题。
+    if (!p.baselinePath.empty ())
+    {
+        if (!p.hasBefore || !p.beforeOk)
+            std::printf ("--- 对比上次 ---\n基线读不出来（%s）：%s\n"
+                         "  （基线只是便条，坏了不影响这次巡检的结论）\n",
+                         p.baselinePath.c_str (),
+                         p.hasBefore ? p.beforeWhy.c_str () : "没有上次的基线");
+        else
+            printCompare (p.baselinePath, p.before, o.snap);
+    }
+
+    std::printf ("--- 结论 ---\n%s\n", o.rep.headline ().c_str ());
+
+    if (rc == 1 && o.rep.warnCount () > 0 && o.rep.badCount () == 0)
+        std::printf ("（退 1 的原因只是「资料不全」：再去拿一份完整的材料，别当成发现篡改）\n");
+
+    if (!p.savePath.empty ())
+    {
+        if (p.savedOk)
+            std::printf ("快照：已写 %s（下次用 --baseline %s 对比）\n", p.savePath.c_str (),
+                         p.savePath.c_str ());
+        else
+            std::printf ("快照：写失败 —— %s（不影响本次结论）\n", p.saveWhy.c_str ());
+    }
+}
+
+// ---- M42：可被信号打断的等待 ----
+volatile std::sig_atomic_t g_stop = 0;
+
+extern "C" void onStop (int)
+{
+    g_stop = 1;
+}
+
+void sleepShort (long ms)
+{
+    struct timespec ts;
+    ts.tv_sec  = ms / 1000;
+    ts.tv_nsec = (ms % 1000) * 1000000L;
+    nanosleep (&ts, nullptr);
+}
+
+// 分片睡：每 100ms 看一眼 flag，这样 Ctrl-C / systemctl stop 最多 0.1 秒就停
+void sleepInterruptible (long ms)
+{
+    for (long left = ms; left > 0 && !g_stop; left -= 100) sleepShort (left < 100 ? left : 100);
+}
+
 }   // namespace
 
 int main (int argc, char **argv)
 {
     std::string ledgerPath, streamPath, keyHex, baselinePath, savePath;
     std::vector<std::string> envelopePaths;
+    bool quiet     = false;
+    long watchSec  = 0;
 
     for (int i = 1; i < argc; ++i)
     {
@@ -202,6 +358,19 @@ int main (int argc, char **argv)
         else if (std::strcmp (a, "--key") == 0 && i + 1 < argc) keyHex = argv[++i];
         else if (std::strcmp (a, "--baseline") == 0 && i + 1 < argc) baselinePath = argv[++i];
         else if (std::strcmp (a, "--save") == 0 && i + 1 < argc) savePath = argv[++i];
+        else if (std::strcmp (a, "--quiet") == 0) quiet = true;
+        else if (std::strcmp (a, "--watch") == 0 && i + 1 < argc)
+        {
+            char         *end = nullptr;
+            const long    v   = std::strtol (argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0' || v <= 0 || v > 604800)
+            {
+                std::fprintf (stderr, "--watch 要一个 1..604800 的秒数（最多一周）\n");
+                return 2;
+            }
+            watchSec = v;
+            quiet    = true;   // --watch 就是"自己循环的 --quiet"
+        }
         else if (std::strcmp (a, "-h") == 0 || std::strcmp (a, "--help") == 0)
         {
             usage (argv[0]);
@@ -236,72 +405,89 @@ int main (int argc, char **argv)
         return 2;
     }
 
-    audit::Report   rep;
-    audit::Snapshot snap;   // M41：这次的可比较数字（给 --save / 下次 --baseline 用）
-    // ★ 逐层不早退：第一层坏了，也要把后面两层核完 ——
-    //   巡检要一次看清全貌，不然下一次重跑还是只看到第一层。
-    if (!ledgerPath.empty ()) auditLedger (ledgerPath, key, rep, snap);
-    else rep.add ("越权账", audit::LayerState::Skipped, "这次没给 --deny-ledger");
-    if (!streamPath.empty ()) auditStream (streamPath, key, rep, snap);
-    else rep.add ("流式账", audit::LayerState::Skipped, "这次没给 --stream");
-    if (!envelopePaths.empty ()) auditEnvelopes (envelopePaths, key, streamPath, rep, snap);
-    else rep.add ("信封", audit::LayerState::Skipped, "这次没给 --envelope");
-    snap.sec = deny::nowSec ();
+    // --watch 时若给了 --baseline 没给 --save，就回写同一个文件：
+    // 不滚动，第二趟就会永远跟"最早的自己"比，静默判据立刻失真。
+    if (watchSec > 0 && savePath.empty () && !baselinePath.empty ()) savePath = baselinePath;
 
-    std::printf ("=== doip-checkup：%zu 层巡检 ===\n", rep.layers.size ());
-    for (std::size_t i = 0; i < rep.layers.size (); ++i)
-    {
-        const audit::Layer &l = rep.layers[i];
-        // 层状态写进快照：与 report 用的是同一份判定（不另算一遍，免得两处打架）。
-        if (l.name == "越权账") snap.ledgerState = static_cast<int> (l.state);
-        else if (l.name == "流式账") snap.streamState = static_cast<int> (l.state);
-        else if (l.name.compare (0, 6, "信封") == 0) snap.envState = static_cast<int> (l.state);
-        std::printf ("[%zu/%zu] %-14s %-8s %s\n", i + 1, rep.layers.size (), l.name.c_str (),
-                     audit::stateName (l.state), l.detail.c_str ());
-    }
+    Ctx c;
+    c.ledgerPath    = ledgerPath;
+    c.streamPath    = streamPath;
+    c.envelopePaths = envelopePaths;
+    c.key           = key;
 
-    // ★ M41：基线对比。基线是**便条**不是证据 ——
-    //   读不出来（文件不在 / 被改坏）只报一句，**不影响退出码**：
-    //   退出码回答的是"这批材料能不能下结论"，跟"上次记了什么"是两个问题。
+    // 上次的基线只读一次（--watch 之后靠内存滚动，不再回读文件）
+    PrintOpts p;
+    p.baselinePath = baselinePath;
+    p.savePath     = savePath;
     if (!baselinePath.empty ())
     {
-        audit::Snapshot before;
-        std::string     bw;
-        if (!audit::snapshotLoad (baselinePath, before, bw))
-        {
-            std::printf ("--- 对比上次 ---\n基线读不出来（%s）：%s\n"
-                         "  （基线只是便条，坏了不影响这次巡检的结论）\n",
-                         baselinePath.c_str (), bw.c_str ());
-        }
-        else
-        {
-            std::printf ("--- 对比上次（%s，第 %u 秒那次）---\n", baselinePath.c_str (),
-                         static_cast<unsigned> (before.sec));
-            const std::vector<std::string> ch = audit::describeChanges (before, snap);
-            if (ch.empty ())
-                std::printf ("和上次比没有变化（数字一模一样——真没变，还是只换了账没换场景？）\n");
-            else
-                for (const std::string &line : ch)
-                    std::printf ("  · %s\n", line.c_str ());
-            std::printf ("  （只报变化，不替人判断「这是变好还是变坏」）\n");
-        }
+        p.hasBefore = audit::snapshotLoad (baselinePath, p.before, p.beforeWhy);
+        p.beforeOk  = p.hasBefore;
     }
 
-    std::printf ("--- 结论 ---\n%s\n", rep.headline ().c_str ());
-
-    const int rc = rep.exitCode ();
-    if (rc == 1 && rep.warnCount () > 0 && rep.badCount () == 0)
-        std::printf ("（退 1 的原因只是「资料不全」：再去拿一份完整的材料，别当成发现篡改）\n");
-
-    // ★ 保存放在最后：先比完旧基线，再覆盖写新的 —— 一条命令就能滚动更新。
-    if (!savePath.empty ())
+    if (watchSec <= 0)
     {
-        std::string      sw;
-        if (audit::snapshotSave (savePath, snap, sw))
-            std::printf ("快照：已写 %s（下次用 --baseline %s 对比）\n", savePath.c_str (),
-                         savePath.c_str ());
-        else
-            std::printf ("快照：写失败 —— %s（不影响本次结论）\n", sw.c_str ());
+        // ---- 单次模式（M41 的老行为；--quiet 时按判据决定说多少）----
+        const Outcome o = runOnce (c);
+        if (!savePath.empty ()) p.savedOk = audit::snapshotSave (savePath, o.snap, p.saveWhy);
+
+        audit::Speak speak = audit::Speak::Full;
+        if (quiet)
+        {
+            const audit::Decision d = audit::decideSpeak (
+                p.hasBefore, p.beforeOk, p.before, o.snap, o.rep.exitCode (), p.savedOk);
+            speak = d.speak;
+            // 每一档都往 stderr 记一句（包括"全说"）——
+            // 日志要能回答的不是"今天怎么没报警"，而是"今天凭什么报了/没报"。
+            std::fprintf (stderr, "[quiet] %s：%s\n", audit::speakName (speak), d.why.c_str ());
+        }
+        printOutcome (o, p, speak);
+        return o.rep.exitCode ();
     }
-    return rc;
+
+    // ---- 循环模式（M42）----
+    std::signal (SIGINT, onStop);
+    std::signal (SIGTERM, onStop);
+
+    // 启动行走 stderr：stdout 要留给"有变化"的内容，好直接管道给告警脚本。
+    // 这一行也是"装对了没"的证据 —— 沉默的守护进程最怕的是以为自己装着。
+    std::fprintf (stderr,
+                  "[watch] 每 %ld 秒跑一次，有变化才说话；基线 %s\n"
+                  "        沉默不代表没跑：基线文件的秒会一直往前滚，那是它的心跳。\n",
+                  watchSec, savePath.empty () ? "（不落盘，只与上一趟比）" : savePath.c_str ());
+
+    for (long round = 1; !g_stop; ++round)
+    {
+        const Outcome o = runOnce (c);
+
+        // ★ 先写便条，再决定说多少：因为"便条没写出去"本身就是必须出声的理由。
+        bool savedOk = true;
+        if (!savePath.empty ()) savedOk = audit::snapshotSave (savePath, o.snap, p.saveWhy);
+
+        PrintOpts q = p;
+        q.savedOk   = savedOk;
+        const audit::Decision d = audit::decideSpeak (
+            p.hasBefore, p.beforeOk, p.before, o.snap, o.rep.exitCode (), savedOk);
+
+        if (d.speak == audit::Speak::Silence)
+            std::fprintf (stderr, "[watch] 第 %ld 趟：%s（基线已滚动，这就是心跳）\n", round,
+                          d.why.c_str ());
+        else
+            std::fprintf (stderr, "[watch] 第 %ld 趟：%s —— %s\n", round,
+                          audit::speakName (d.speak), d.why.c_str ());
+
+        printOutcome (o, q, d.speak);
+        std::fflush (stdout);
+
+        // 滚动到内存里，下一趟就跟这一趟比
+        p.before    = o.snap;
+        p.hasBefore = true;
+        p.beforeOk  = true;
+
+        if (g_stop) break;
+        sleepInterruptible (watchSec * 1000L);
+    }
+
+    std::fprintf (stderr, "[watch] 收到停止信号，干净退出。\n");
+    return 0;
 }
