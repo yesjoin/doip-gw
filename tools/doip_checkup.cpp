@@ -35,6 +35,7 @@
 #include "DenyLedger.h"
 #include "DenyStream.h"
 #include "FleetReport.h"
+#include "FleetBaseline.h"
 
 using namespace doip;
 
@@ -63,8 +64,12 @@ void usage (const char *me)
         "                    沉默不代表没跑：基线的秒一直在往前滚，那就是心跳。\n"
         "      --fleet     ：车队清单（M43）——一行一台车，跑完按「脏度」倒序排。\n"
         "                    格式：FLEET 1 / T 名字|账|流|信封 / SUM 16hex；某层不给写 -\n"
-        "                    ★ 与 --quiet / --watch / --baseline / --save 互斥：车队基线在下一步，\n"
-        "                      现在假装支持会得到一份「永远全说」的静默，比不支持更糟。\n",
+        "      --fleet + --baseline / --save（M44）：车队便条，回答「哪台车比上次脏了」。\n"
+        "                    一台车一行：FLEETCHECK 1 / C 名字 秒8 状态3 账条4 账次8 流行6 流挡6 心跳6 锚2 / SUM 16hex\n"
+        "                    ★ 逐台比，只报变了的车；新车出现、车从清单里消失单独报。\n"
+        "                    ★ 不给 --baseline 就是第一次跑（全说）；便条坏了照样全说（它是便条，不是证据）。\n"
+        "                    ★ 与 --quiet / --watch 可以一起用：整队都没变 → 整体沉默；\n"
+        "                      只有数字变 → 只报哪台哪项多了少了；结论变 / 有车进出 → 全说。\n",
         me);
 }
 
@@ -404,17 +409,16 @@ int main (int argc, char **argv)
         key = &secret;
     }
 
-    // ---- 车队模式（M43）----
+    // ---- 车队模式（M43 汇总 / M44 车队基线）----
     if (!fleetPath.empty ())
     {
-        // 互斥：车队基线要做的事（逐台对、报哪台变了、新车与消失的车）比"存一份快照"
-        // 复杂得多。现在假装支持，会得到一份"永远全说"的静默 —— 比不支持更糟。
-        if (!baselinePath.empty () || !savePath.empty () || watchSec > 0 || quiet)
+        // 单台参数与车队模式混用是无意义的：清单里每台车的路径都在清单里。
+        // 与其猜"你给的这个 --deny-ledger 是想给哪台车"，不如直接说清。
+        if (!ledgerPath.empty () || !streamPath.empty () || !envelopePaths.empty ())
         {
             std::fprintf (stderr,
-                          "--fleet 暂时不能与 --quiet / --watch / --baseline / --save 一起用：\n"
-                          "  车队基线（哪台车比上次脏了）是下一步的事；现在硬塞会得到一份\n"
-                          "  「永远全说」的静默，比不支持更糟。\n");
+                          "--fleet 用的是清单里的路径，不能再给 --deny-ledger / --stream / --envelope\n"
+                          "  （想只巡一台车，就别用 --fleet）\n");
             return 2;
         }
 
@@ -431,38 +435,157 @@ int main (int argc, char **argv)
             return 2;
         }
 
-        // 逐台跑：一台读不出来不拖累其他台（跟"逐层不早退"是同一个道理）
-        std::vector<audit::FleetEntry> entries;
-        for (const audit::FleetRow &r : rows)
+        // --watch 时若给了 --baseline 没给 --save，就回写同一个文件（与单台模式同一规矩）
+        if (watchSec > 0 && savePath.empty () && !baselinePath.empty ()) savePath = baselinePath;
+        if (watchSec > 0 && savePath.empty ())
         {
-            Ctx fc;
-            fc.ledgerPath = r.ledger;
-            fc.streamPath = r.stream;
-            if (!r.envelope.empty ()) fc.envelopePaths.push_back (r.envelope);
-            fc.key = key;
-
-            Outcome               o = runOnce (fc);
-            audit::FleetEntry     fe;
-            fe.name = r.name;
-            fe.rep  = o.rep;
-            fe.snap = o.snap;
-            entries.push_back (fe);
+            std::fprintf (stderr,
+                          "--fleet --watch 要给 --baseline（它同时当滚动文件）：\n"
+                          "  不给基准的循环只能跟自己的上一趟比，进程一重启就全忘，\n"
+                          "  而且没有「基线在滚 = 我还活着」这条心跳。\n");
+            return 2;
         }
 
-        const audit::FleetSummary fs = audit::fleetSummarize (entries);
-        std::printf ("=== 车队巡检：%zu 台车 ===\n", fs.entries.size ());
-        for (std::size_t i = 0; i < fs.entries.size (); ++i)
+        // 上次的车队便条只读一次
+        audit::FleetCheckpoint before;
+        bool                    hasBefore = false, beforeOk = false;
+        std::string             beforeWhy;
+        if (!baselinePath.empty ())
         {
-            const audit::FleetEntry &e = fs.entries[i];
-            const char              *mark = e.rep.badCount () > 0     ? "不通过"
-                                            : e.rep.okCount () == 0    ? "没查成"
-                                            : e.rep.warnCount () > 0   ? "资料不全"
-                                                                      : "通过";
-            std::printf ("[%zu/%zu] %-12s %-8s %s\n", i + 1, fs.entries.size (), e.name.c_str (),
-                         mark, audit::fleetLanes (e).c_str ());
+            hasBefore = audit::fleetCheckLoad (baselinePath, before, beforeWhy);
+            beforeOk  = hasBefore;
         }
-        std::printf ("--- 结论 ---\n%s\n", fs.headline ().c_str ());
-        return fs.exitCode ();
+
+        std::signal (SIGINT, onStop);
+        std::signal (SIGTERM, onStop);
+        if (watchSec > 0)
+            std::fprintf (stderr,
+                          "[watch] 每 %ld 秒跑一次车队，有变化才说话；车队便条 %s\n"
+                          "        沉默不代表没跑：便条里的秒会一直往前滚，那是它的心跳。\n",
+                          watchSec, savePath.c_str ());
+
+        for (long round = 1; !g_stop; ++round)
+        {
+            // 逐台跑：一台读不出来不拖累其他台（跟"逐层不早退"是同一个道理）
+            std::vector<audit::FleetEntry> entries;
+            audit::FleetCheckpoint        now;
+            for (const audit::FleetRow &r : rows)
+            {
+                Ctx fc;
+                fc.ledgerPath = r.ledger;
+                fc.streamPath = r.stream;
+                if (!r.envelope.empty ()) fc.envelopePaths.push_back (r.envelope);
+                fc.key = key;
+
+                Outcome           o = runOnce (fc);
+                audit::FleetEntry fe;
+                fe.name = r.name;
+                fe.rep  = o.rep;
+                fe.snap = o.snap;
+                entries.push_back (fe);
+
+                audit::FleetLine fl;
+                fl.name = r.name;
+                fl.snap = o.snap;
+                now.cars.push_back (fl);
+            }
+
+            const audit::FleetSummary fs = audit::fleetSummarize (entries);
+
+            // ★ 先写便条，再决定说多少（"便条没写出去"本身就是必须出声的理由）
+            bool        savedOk = true;
+            std::string saveWhy;
+            if (!savePath.empty ()) savedOk = audit::fleetCheckSave (savePath, now, saveWhy);
+
+            const audit::FleetDelta delta = hasBefore && beforeOk
+                                                ? audit::fleetDiff (before, now)
+                                                : audit::FleetDelta ();
+            audit::FleetSay say;
+            say.speak = audit::Speak::Full;
+            if (quiet)
+                say = audit::fleetDecideSpeak (hasBefore, beforeOk, delta, savedOk);
+
+            if (watchSec > 0 || quiet)
+            {
+                if (watchSec > 0)
+                    std::fprintf (stderr, "[watch] 第 %ld 趟：%s —— %s\n", round,
+                                  audit::speakName (say.speak), say.why.c_str ());
+                else
+                    std::fprintf (stderr, "[quiet] %s：%s\n", audit::speakName (say.speak),
+                                  say.why.c_str ());
+            }
+
+            if (say.speak != audit::Speak::Silence)
+            {
+                // Summary 不重播逐台清单（人只想知道哪台哪项变了）
+                if (say.speak == audit::Speak::Full)
+                {
+                    std::printf ("=== 车队巡检：%zu 台车 ===\n", fs.entries.size ());
+                    for (std::size_t i = 0; i < fs.entries.size (); ++i)
+                    {
+                        const audit::FleetEntry &e    = fs.entries[i];
+                        const char              *mark = e.rep.badCount () > 0   ? "不通过"
+                                                        : e.rep.okCount () == 0  ? "没查成"
+                                                        : e.rep.warnCount () > 0 ? "资料不全"
+                                                                                : "通过";
+                        std::printf ("[%zu/%zu] %-12s %-8s %s\n", i + 1, fs.entries.size (),
+                                     e.name.c_str (), mark, audit::fleetLanes (e).c_str ());
+                    }
+                }
+                else
+                {
+                    std::printf ("=== 车队巡检：只有数字变了 ===\n");
+                }
+
+                if (!baselinePath.empty ())
+                {
+                    if (!hasBefore || !beforeOk)
+                        std::printf ("--- 对比上次 ---\n车队便条读不出来（%s）：%s\n"
+                                     "  （便条只是便条，坏了不影响这次巡检的结论）\n",
+                                     baselinePath.c_str (),
+                                     hasBefore ? beforeWhy.c_str () : "没有上次的车队便条");
+                    else if (delta.empty ())
+                        std::printf ("--- 对比上次（%s）---\n每台车都没变\n"
+                                     "  （只报变化，不替人判断「这是变好还是变坏」）\n",
+                                     baselinePath.c_str ());
+                    else
+                    {
+                        std::printf ("--- 对比上次（%s：%zu 台 → %zu 台）---\n",
+                                     baselinePath.c_str (), before.cars.size (), now.cars.size ());
+                        for (const audit::CarChange &c : delta.cars)
+                        {
+                            std::printf ("  · %s：%s\n", c.name.c_str (), c.lines[0].c_str ());
+                            for (std::size_t k = 1; k < c.lines.size (); ++k)
+                                std::printf ("      · %s\n", c.lines[k].c_str ());
+                        }
+                        std::printf ("  （只报变化，不替人判断「这是变好还是变坏」）\n");
+                    }
+                }
+
+                std::printf ("--- 结论 ---\n%s\n", fs.headline ().c_str ());
+
+                if (!savePath.empty ())
+                {
+                    if (savedOk)
+                        std::printf ("车队便条：已写 %s\n", savePath.c_str ());
+                    else
+                        std::printf ("车队便条：写失败 —— %s（不影响本次结论）\n", saveWhy.c_str ());
+                }
+                std::fflush (stdout);
+            }
+
+            // 滚动到内存里
+            before    = now;
+            hasBefore = true;
+            beforeOk  = true;
+
+            if (watchSec <= 0) return fs.exitCode ();
+            if (g_stop) break;
+            sleepInterruptible (watchSec * 1000L);
+        }
+
+        std::fprintf (stderr, "[watch] 收到停止信号，干净退出。\n");
+        return 0;
     }
 
     if (ledgerPath.empty () && streamPath.empty () && envelopePaths.empty ())

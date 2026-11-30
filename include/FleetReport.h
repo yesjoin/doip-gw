@@ -137,6 +137,13 @@ inline bool fleetParse (const std::string &text, std::vector<FleetRow> &out, std
             why = "有一台车没有名字（报告里会分不清谁是谁）";
             return false;
         }
+        // M44 补：车队便条是「C 名字 8 个数字」，名字一含空格，写进去再读回来
+        // 就会错位——那会变成一条"永远对不上"的便条。在源头禁掉。
+        if (row.name.find (' ') != std::string::npos)
+        {
+            why = "车名不许含空格：「" + row.name + "」（车队便条用空格分段）";
+            return false;
+        }
         for (const FleetRow &r : out)
             if (r.name == row.name)
             {
