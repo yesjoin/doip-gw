@@ -1,0 +1,369 @@
+#pragma once
+// ============================================================================
+// CheckRuns.h —— M45：巡检历史（这台是第一次坏，还是已经坏了三天？）
+//
+// M44 有了车队便条，能回答「哪台车比上次脏了」。但现场第三天早上问的是：
+//
+//   **「这台车是今天第一次坏，还是已经坏了三天没人管？」**
+//
+// 便条只有「上一份」，答不了这个问题。要答它，必须有**过去**。
+//
+// ★ 与便条的根本区别：便条可以覆盖，历史不能
+//   便条每次重写整个文件（M44 的 --save）。历史只能**追加**——一覆盖，过去就没了。
+//   所以这里不写「一份 SUM」：整份 SUM 每追加一次就得重写全文，那就不叫追加了。
+//   改成**每行自带一个短校验**：一行坏了只丢这一行，其余照用。
+//
+// ★ 能推的就不存
+//   行里只存「序号 + 秒 + 每台车三层状态」。总台数、几台不通过、几台没查成，
+//   全部从状态推。存了就是多几个能对不上的地方（M42 退出码、M44 便条同一套理由）。
+//
+// ★ 删行会留空档
+//   序号连续是这一套的老规矩（M36 流式账）。中间少一号，说明有人删了一行——
+//   那不是「数据问题」，是「历史被动过」，必须说得出来。
+// ============================================================================
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+#include "CheckpointBaseline.h"   // pad
+#include "DenyLedger.h"           // parseDec
+#include "Sha256.h"
+
+namespace doip
+{
+namespace audit
+{
+
+inline constexpr std::size_t kRunKeep  = 64;   // 只看最近 64 次（读的时候截，不删文件）
+inline constexpr int         kRunAbsent = 4;   // 「这台车不在那次巡检里」的类别号
+
+// 三层状态的一位 → 类别（M40 的编号：0 通过 / 1 资料不全 / 2 不通过 / 3 未提供）
+inline int runStateClass (char c)
+{
+    switch (c)
+    {
+    case '0': return 0;
+    case '1': return 1;
+    case '2': return 2;
+    case '3': return 3;
+    default: return 3;
+    }
+}
+
+// 一台车三种状态合成一个类别：不通过 > 资料不全 > 未提供 > 通过。
+// 顺序不是「越严重越靠前」的直觉排序 —— 未提供比通过严重（它没证明什么），
+// 但比资料不全轻（资料不全至少查了一部分）。这跟 M43 的脏度口径一致。
+inline int runSeverity (int cls)
+{
+    switch (cls)
+    {
+    case 2: return 3;
+    case 1: return 2;
+    case 3: return 1;
+    default: return 0;
+    }
+}
+
+inline int runWorstOf (const std::string &state3)
+{
+    int best = 0, bestW = -1;
+    for (char c : state3)
+    {
+        const int cl = runStateClass (c);
+        const int w  = runSeverity (cl);
+        if (w > bestW) { bestW = w; best = cl; }
+    }
+    return best;
+}
+
+inline const char *runClassName (int cls)
+{
+    switch (cls)
+    {
+    case 0: return "通过";
+    case 1: return "资料不全";
+    case 2: return "不通过";
+    case 3: return "没查成";
+    default: return "不在";
+    }
+}
+
+struct RunCell
+{
+    std::string name;
+    std::string state;   // 3 个字符
+};
+
+struct RunEntry
+{
+    std::uint32_t        seq = 0;
+    std::uint32_t        sec = 0;
+    std::vector<RunCell> cells;
+
+    int classOf (const std::string &name) const
+    {
+        for (const RunCell &c : cells)
+            if (c.name == name) return runWorstOf (c.state);
+        return kRunAbsent;
+    }
+
+    int badCount () const
+    {
+        int n = 0;
+        for (const RunCell &c : cells)
+            if (runWorstOf (c.state) == 2) ++n;
+        return n;
+    }
+};
+
+struct RunLog
+{
+    std::vector<RunEntry> entries;        // 旧的在前，新的在后
+    std::size_t           badLines  = 0;  // 读不出来的行数（只丢那一行）
+    std::size_t           missing   = 0;  // 序号缺号数（有人删过行）
+    std::size_t           fileCount = 0;  // 文件里一共有几行（含被截掉的）
+    bool                  truncated = false;
+
+    bool empty () const { return entries.empty (); }
+    const RunEntry *last () const { return entries.empty () ? nullptr : &entries.back (); }
+};
+
+// ---- 一行 ----
+//   R <序号4> <秒8> <名字:状态3> <名字:状态3> ... <8hex>
+//   行尾 8hex = sha256(行前缀) 前 8 位
+inline std::string runLineBody (const RunEntry &e)
+{
+    std::string b = "R " + pad (e.seq, 4) + " " + pad (e.sec, 8);
+    for (const RunCell &c : e.cells) b += " " + c.name + ":" + c.state;
+    return b;
+}
+
+inline std::string runLineText (const RunEntry &e)
+{
+    const std::string b = runLineBody (e);
+    return b + " " + Sha256::hex (Sha256::ofText (b)).substr (0, 8) + "\n";
+}
+
+inline bool runParseLine (const std::string &line, RunEntry &out, std::string &why)
+{
+    out = RunEntry ();
+    why.clear ();
+    if (line.rfind ("R ", 0) != 0)
+    {
+        why = "历史里有一行不是 R 开头";
+        return false;
+    }
+    // 切段
+    std::vector<std::string> parts;
+    std::size_t              p = 0;
+    while (p <= line.size ())
+    {
+        std::size_t sp = line.find (' ', p);
+        if (sp == std::string::npos) sp = line.size ();
+        parts.push_back (line.substr (p, sp - p));
+        if (sp == line.size ()) break;
+        p = sp + 1;
+    }
+    if (parts.size () < 4)
+    {
+        why = "历史行太短（至少要 R + 序号 + 秒 + 校验）";
+        return false;
+    }
+    // 行尾校验
+    const std::string sum   = parts.back ();
+    std::string       front = line;
+    front.erase (front.size () - sum.size () - 1);
+    if (sum != Sha256::hex (Sha256::ofText (front)).substr (0, 8))
+    {
+        why = "这一行的校验对不上（被改过，或者没写完）";
+        return false;
+    }
+    std::uint64_t seq = 0, sec = 0;
+    if (!deny::parseDec (parts[1], seq) || !deny::parseDec (parts[2], sec))
+    {
+        why = "历史行的序号或秒不是十进制";
+        return false;
+    }
+    out.seq = static_cast<std::uint32_t> (seq);
+    out.sec = static_cast<std::uint32_t> (sec);
+    for (std::size_t i = 3; i + 1 < parts.size (); ++i)
+    {
+        const std::size_t colon = parts[i].rfind (':');
+        if (colon == std::string::npos || colon == 0 || parts[i].size () - colon - 1 != 3)
+        {
+            why = "历史行里有一台车的写法不对（要 名字:三位状态）";
+            return false;
+        }
+        RunCell c;
+        c.name  = parts[i].substr (0, colon);
+        c.state = parts[i].substr (colon + 1);
+        out.cells.push_back (c);
+    }
+    if (out.cells.empty ())
+    {
+        why = "历史行里一台车都没有";
+        return false;
+    }
+    return true;
+}
+
+// ---- 整份 ----
+//   DOIPRUNS 1
+//   R ...
+//   R ...
+// 头行之后全是 R 行；头行本身不带校验（它只有一个固定字符串，改一眼就看得见）。
+inline bool runParse (const std::string &text, RunLog &out, std::string &why)
+{
+    out = RunLog ();
+    why.clear ();
+
+    std::vector<std::string> lines;
+    std::size_t              pos = 0;
+    while (pos <= text.size ())
+    {
+        std::size_t e = text.find ('\n', pos);
+        if (e == std::string::npos) e = text.size ();
+        std::string ln = text.substr (pos, e - pos);
+        if (!ln.empty () && ln.back () == '\r') ln.pop_back ();
+        if (!ln.empty ()) lines.push_back (ln);
+        if (e == text.size ()) break;
+        pos = e + 1;
+    }
+    if (lines.empty ())
+    {
+        why = "历史文件是空的";
+        return false;
+    }
+    if (lines[0] != "DOIPRUNS 1")
+    {
+        why = "历史文件版本行不对（要 DOIPRUNS 1）";
+        return false;
+    }
+
+    std::vector<RunEntry> all;
+    for (std::size_t i = 1; i < lines.size (); ++i)
+    {
+        RunEntry    e;
+        std::string w;
+        if (!runParseLine (lines[i], e, w))
+        {
+            ++out.badLines;   // 一行坏了只丢这一行 —— 追加式流水必须这样
+            continue;
+        }
+        all.push_back (e);
+    }
+    if (all.empty ())
+    {
+        why = "历史文件里一行可读的巡检都没有";
+        return false;
+    }
+
+    // 序号必须严格递增（缺号 = 有人删过行）
+    for (std::size_t i = 1; i < all.size (); ++i)
+        if (all[i].seq <= all[i - 1].seq) ++out.missing;
+        else if (all[i].seq != all[i - 1].seq + 1) ++out.missing;
+
+    out.fileCount = all.size ();
+    if (all.size () > kRunKeep)
+    {
+        out.truncated = true;
+        all.erase (all.begin (), all.end () - static_cast<long> (kRunKeep));
+    }
+    out.entries = std::move (all);
+    return true;
+}
+
+// 文件不存在 = 还没有历史（第一次跑），不算错。
+inline bool runLoad (const std::string &path, RunLog &out, bool &exists, std::string &why)
+{
+    out    = RunLog ();
+    exists = false;
+    why.clear ();
+    std::FILE *f = std::fopen (path.c_str (), "rb");
+    if (f == nullptr)
+    {
+        out.entries.clear ();
+        return true;   // 没历史不是错误
+    }
+    exists = true;
+    std::string text;
+    char        buf[512];
+    std::size_t n = 0;
+    while ((n = std::fread (buf, 1, sizeof buf, f)) > 0) text.append (buf, n);
+    std::fclose (f);
+    return runParse (text, out, why);
+}
+
+inline bool runNextSeq (const RunLog &log, std::uint32_t &next)
+{
+    if (log.entries.empty ()) { next = 1; return true; }
+    next = log.entries.back ().seq + 1;
+    return true;
+}
+
+// 追加一行。文件不存在就先写头行 —— 追加式的好处是永远不用重写已有内容。
+inline bool runAppend (const std::string &path, const RunEntry &e, bool fileExists, std::string &why)
+{
+    std::FILE *f = std::fopen (path.c_str (), fileExists ? "ab" : "wb");
+    if (f == nullptr)
+    {
+        why = "历史文件写不进去（打不开 " + path + "）";
+        return false;
+    }
+    std::string out;
+    if (!fileExists) out = "DOIPRUNS 1\n";
+    out += runLineText (e);
+    const bool ok = std::fwrite (out.data (), 1, out.size (), f) == out.size () &&
+                    std::fflush (f) == 0;
+    std::fclose (f);
+    if (!ok) why = "历史文件写失败（" + path + "）";
+    return ok;
+}
+
+// ---- 连着看 ----
+// kind  = 最近一次的类别（含这次）
+// count = 同一类别连续出现了几次（含这次）
+// prevKind = 连续块之前那次的类别（kRunAbsent = 那次这台不在；hasPrev 说明还有更早的）
+struct Streak
+{
+    int  kind     = kRunAbsent;
+    int  count    = 0;
+    int  prevKind = kRunAbsent;
+    bool hasPrev  = false;
+    bool valid    = false;   // 历史里根本没有这次（写失败时）
+};
+
+inline Streak runStreak (const RunLog &log, const std::string &name)
+{
+    Streak s;
+    if (log.entries.empty ()) return s;
+
+    const int last = log.entries.back ().classOf (name);
+    if (last == kRunAbsent) return s;   // 这次压根没查这台
+
+    s.valid = true;
+    s.kind  = last;
+    s.count = 0;
+    for (std::size_t i = log.entries.size (); i-- > 0;)
+    {
+        const int k = log.entries[i].classOf (name);
+        if (k == last) { ++s.count; continue; }
+        s.prevKind = k;
+        s.hasPrev  = true;
+        break;
+    }
+    return s;
+}
+
+// 这段要不要出现在报告里：连续 2 次以上的问题，或者「跟上次不一样」。
+// 连续通过不报 —— 报告里最吵的东西就是好消息（M42 的「沉默」同一个道理）。
+inline bool streakWorthTelling (const Streak &s)
+{
+    if (!s.valid) return false;
+    if (s.count >= 2) return s.kind != 0;
+    if (!s.hasPrev) return true;          // 历史里第一次记到这台
+    return s.prevKind != s.kind;
+}
+
+}   // namespace audit
+}   // namespace doip

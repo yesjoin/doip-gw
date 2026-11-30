@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <algorithm>
 #include <string>
 #include <vector>
 #include "ActivationAuth.h"
@@ -36,6 +37,7 @@
 #include "DenyStream.h"
 #include "FleetReport.h"
 #include "FleetBaseline.h"
+#include "CheckRuns.h"
 
 using namespace doip;
 
@@ -69,7 +71,12 @@ void usage (const char *me)
         "                    ★ 逐台比，只报变了的车；新车出现、车从清单里消失单独报。\n"
         "                    ★ 不给 --baseline 就是第一次跑（全说）；便条坏了照样全说（它是便条，不是证据）。\n"
         "                    ★ 与 --quiet / --watch 可以一起用：整队都没变 → 整体沉默；\n"
-        "                      只有数字变 → 只报哪台哪项多了少了；结论变 / 有车进出 → 全说。\n",
+        "                      只有数字变 → 只报哪台哪项多了少了；结论变 / 有车进出 → 全说。\n"
+        "      --fleet + --runs（M45）：巡检历史，回答「这台是第一次坏，还是已经坏了三天」。\n"
+        "                    一次巡检追加一行：R 序号4 秒10 名字:状态3 ... 8hex（每行自带校验）\n"
+        "                    ★ 只追加、不覆盖：整份 SUM 每写一次都要重写全文，那不叫历史。\n"
+        "                    ★ 行坏了只丢那一行；序号缺号会报出来（删过行）。用 --runs 才记。\n"
+        "                    ★ 与 --watch 互斥：循环每 N 秒一条，几小时就把最近 64 次占满。\n",
         me);
 }
 
@@ -353,7 +360,7 @@ void sleepInterruptible (long ms)
 
 int main (int argc, char **argv)
 {
-    std::string ledgerPath, streamPath, keyHex, baselinePath, savePath, fleetPath;
+    std::string ledgerPath, streamPath, keyHex, baselinePath, savePath, fleetPath, runsPath;
     std::vector<std::string> envelopePaths;
     bool quiet     = false;
     long watchSec  = 0;
@@ -369,6 +376,7 @@ int main (int argc, char **argv)
         else if (std::strcmp (a, "--baseline") == 0 && i + 1 < argc) baselinePath = argv[++i];
         else if (std::strcmp (a, "--save") == 0 && i + 1 < argc) savePath = argv[++i];
         else if (std::strcmp (a, "--fleet") == 0 && i + 1 < argc) fleetPath = argv[++i];
+        else if (std::strcmp (a, "--runs") == 0 && i + 1 < argc) runsPath = argv[++i];
         else if (std::strcmp (a, "--quiet") == 0) quiet = true;
         else if (std::strcmp (a, "--watch") == 0 && i + 1 < argc)
         {
@@ -409,9 +417,29 @@ int main (int argc, char **argv)
         key = &secret;
     }
 
-    // ---- 车队模式（M43 汇总 / M44 车队基线）----
+    // --runs 只跟车队一起用：历史记的是「一次车队巡检一条」
+    if (!runsPath.empty () && fleetPath.empty ())
+    {
+        std::fprintf (stderr,
+                      "--runs 只跟 --fleet 一起用：历史记的是「一次车队巡检一条」，\n"
+                      "  单台巡检的「连续几次」是另一件事，现在不掺在一起。\n");
+        return 2;
+    }
+
+    // ---- 车队模式（M43 汇总 / M44 车队基线 / M45 历史）----
     if (!fleetPath.empty ())
     {
+        // --runs 只跟车队一起用：历史记的是「一次车队巡检一条」
+        if (!runsPath.empty () && watchSec > 0)
+        {
+            std::fprintf (stderr,
+                          "--runs 不能与 --watch 一起用：\n"
+                          "  历史是「一次巡检一条」，循环模式每 N 秒一条，几小时就把最近 %zu 次占满，\n"
+                          "  真正有用的「昨天 / 今天」全被挤掉。要留历史就别开循环。\n",
+                          audit::kRunKeep);
+            return 2;
+        }
+
         // 单台参数与车队模式混用是无意义的：清单里每台车的路径都在清单里。
         // 与其猜"你给的这个 --deny-ledger 是想给哪台车"，不如直接说清。
         if (!ledgerPath.empty () || !streamPath.empty () || !envelopePaths.empty ())
@@ -497,6 +525,42 @@ int main (int argc, char **argv)
             std::string saveWhy;
             if (!savePath.empty ()) savedOk = audit::fleetCheckSave (savePath, now, saveWhy);
 
+            // ---- 历史（M45）：一次巡检追加一行 ----
+            // 历史写不进去也强制全说，理由跟便条一样：这次没记上，趋势从此算不准。
+            bool          runsOk    = true;
+            bool          runsExist = false;
+            std::string   runsWhy;
+            audit::RunLog runsLog;
+            if (!runsPath.empty ())
+            {
+                if (!audit::runLoad (runsPath, runsLog, runsExist, runsWhy))
+                {
+                    runsOk = false;   // 读不出来就不追加：往坏文件后面接，只会让它更烂
+                }
+                else
+                {
+                    audit::RunEntry re;
+                    audit::runNextSeq (runsLog, re.seq);
+                    re.sec = static_cast<std::uint32_t> (deny::nowSec ());
+                    for (const audit::FleetLine &l : now.cars)
+                    {
+                        audit::RunCell cell;
+                        cell.name = l.name;
+                        // ★ 三个 char 直接相加是「整数加法」，不是拼字符串
+                        //   （'0'+'0'+'0' = 144，赋给 string 会得到一个非法字节）。
+                        //   所以一个一个 append。
+                        cell.state.assign (1, audit::stateDigit (l.snap.ledgerState));
+                        cell.state += audit::stateDigit (l.snap.streamState);
+                        cell.state += audit::stateDigit (l.snap.envState);
+                        re.cells.push_back (cell);
+                    }
+                    if (audit::runAppend (runsPath, re, runsExist, runsWhy))
+                        runsLog.entries.push_back (re);   // 内存里补上，好算连续
+                    else
+                        runsOk = false;
+                }
+            }
+
             const audit::FleetDelta delta = hasBefore && beforeOk
                                                 ? audit::fleetDiff (before, now)
                                                 : audit::FleetDelta ();
@@ -504,6 +568,11 @@ int main (int argc, char **argv)
             say.speak = audit::Speak::Full;
             if (quiet)
                 say = audit::fleetDecideSpeak (hasBefore, beforeOk, delta, savedOk);
+            if (!runsOk)
+            {
+                say.speak = audit::Speak::Full;
+                say.why   = "历史没写进去 —— 这次没记上，趋势从此算不准";
+            }
 
             if (watchSec > 0 || quiet)
             {
@@ -559,6 +628,67 @@ int main (int argc, char **argv)
                                 std::printf ("      · %s\n", c.lines[k].c_str ());
                         }
                         std::printf ("  （只报变化，不替人判断「这是变好还是变坏」）\n");
+                    }
+                }
+
+                // ---- 连着看（M45）：只在全说时打 ----
+                // Summary 的定义是「结论照旧」；这时每台车的层状态都没变，
+                // 连续次数也就没变，摆出来只是把老消息再说一遍。
+                if (!runsPath.empty () && say.speak == audit::Speak::Full)
+                {
+                    if (!runsOk)
+                    {
+                        std::printf ("--- 连着看 ---\n历史没写进去：%s\n"
+                                     "  （这次照样出结论；但趋势少了一次，下次算出来会偏）\n",
+                                     runsWhy.c_str ());
+                    }
+                    else if (runsLog.entries.size () <= 1)
+                    {
+                        std::printf ("--- 连着看 ---\n历史里只有这一次巡检（%s）\n"
+                                     "  （这次记上了；下次跑才知道「是不是跟上次一样」）\n",
+                                     runsPath.c_str ());
+                    }
+                    else
+                    {
+                        if (runsLog.truncated)
+                            std::printf ("--- 连着看（文件里 %zu 次，这里看最近 %zu 次）---\n",
+                                         runsLog.fileCount, runsLog.entries.size ());
+                        else
+                            std::printf ("--- 连着看（历史 %zu 次巡检）---\n",
+                                         runsLog.entries.size ());
+
+                        // 按名字排，结果可复现（跟 M43 排序同一个理由）
+                        std::vector<std::string> names;
+                        for (const audit::FleetLine &l : now.cars) names.push_back (l.name);
+                        std::sort (names.begin (), names.end ());
+
+                        std::size_t told = 0;
+                        for (const std::string &n : names)
+                        {
+                            const audit::Streak s = audit::runStreak (runsLog, n);
+                            if (!audit::streakWorthTelling (s)) continue;
+                            ++told;
+                            if (s.count >= 2)
+                                std::printf ("  · %s：连续 %d 次%s\n", n.c_str (), s.count,
+                                             audit::runClassName (s.kind));
+                            else if (!s.hasPrev)
+                                std::printf ("  · %s：这次%s（历史里第一次记到这台）\n", n.c_str (),
+                                             audit::runClassName (s.kind));
+                            else
+                                std::printf ("  · %s：这次%s（上次%s）\n", n.c_str (),
+                                             audit::runClassName (s.kind),
+                                             audit::runClassName (s.prevKind));
+                        }
+                        if (told == 0)
+                            std::printf ("  （没有哪台车跟上次不一样，也没有连续 2 次以上的老问题）\n");
+                        if (runsLog.missing > 0)
+                            std::printf ("  ★ 历史里有 %zu 处序号缺号 —— 有人删过行，"
+                                         "「连续几次」可能因此少算\n",
+                                         runsLog.missing);
+                        if (runsLog.badLines > 0)
+                            std::printf ("  ★ 历史里有 %zu 行读不出来（已跳过）；"
+                                         "其余行照用\n",
+                                         runsLog.badLines);
                     }
                 }
 
