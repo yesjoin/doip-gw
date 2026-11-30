@@ -38,6 +38,7 @@
 #include "FleetReport.h"
 #include "FleetBaseline.h"
 #include "CheckRuns.h"
+#include "FlapWatch.h"
 
 using namespace doip;
 
@@ -76,7 +77,11 @@ void usage (const char *me)
         "                    一次巡检追加一行：R 序号4 秒10 名字:状态3 ... 8hex（每行自带校验）\n"
         "                    ★ 只追加、不覆盖：整份 SUM 每写一次都要重写全文，那不叫历史。\n"
         "                    ★ 行坏了只丢那一行；序号缺号会报出来（删过行）。用 --runs 才记。\n"
-        "                    ★ 与 --watch 互斥：循环每 N 秒一条，几小时就把最近 64 次占满。\n",
+        "                    ★ 与 --watch 互斥：循环每 N 秒一条，几小时就把最近 64 次占满。\n"
+        "      --fleet + --runs 还会打印「稳不稳」（M46）：时好时坏的车单独列一段。\n"
+        "                    ★ 判据是「坏成 ≥ 2 段」不是「切换次数」：净 脏 脏 净 是一段\n"
+        "                      故障修好了，不算来回；脏 净 脏 才报。\n"
+        "                    ★ 「不在」的那些次跳过（不算干净也不算脏），窗口固定最近 10 次。\n",
         me);
 }
 
@@ -689,6 +694,22 @@ int main (int argc, char **argv)
                             std::printf ("  ★ 历史里有 %zu 行读不出来（已跳过）；"
                                          "其余行照用\n",
                                          runsLog.badLines);
+
+                        // ---- 稳不稳（M46）：时好时坏 ----
+                        // 「连续坏」归上面那一段；这一段只认「来回」。
+                        const std::vector<audit::Flap> flaps =
+                            audit::flapCars (runsLog, names);
+                        if (!flaps.empty ())
+                        {
+                            std::printf ("--- 稳不稳（只看最近 %zu 次）---\n",
+                                         audit::kFlapWindow);
+                            for (const audit::Flap &f : flaps)
+                                std::printf ("  · %s：时好时坏 —— 最近 %d 次里坏了 %d 次，"
+                                             "分成 %d 段\n",
+                                             f.name.c_str (), f.seen, f.dirty, f.bouts);
+                            std::printf ("  （一段 = 一次连续的不干净；分成多段 = 中间好过。"
+                                         "连着坏一段归上面「连着看」）\n");
+                        }
                     }
                 }
 
