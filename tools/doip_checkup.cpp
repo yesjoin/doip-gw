@@ -43,6 +43,7 @@
 #include "RecordsAgree.h"
 #include "RunChange.h"
 #include "TimeWords.h"
+#include "RestartMark.h"
 
 using namespace doip;
 
@@ -706,6 +707,25 @@ int main (int argc, char **argv)
                     }
                     else
                     {
+                        // M51：先说清楚这份历史跨了几次开机 —— 时间是分段的
+                        const audit::Timeline tl = audit::scanRestarts (runsLog);
+                        if (!tl.restarts.empty ())
+                        {
+                            std::printf ("--- 这份历史（%zu 次巡检，跨 %zu 次重启）---\n",
+                                         runsLog.entries.size (), tl.restarts.size ());
+                            std::size_t shown = 0;
+                            for (const audit::Restart &r : tl.restarts)
+                            {
+                                if (shown == 3) { std::printf ("  · …（后面还有 %zu 处）\n",
+                                                               tl.restarts.size () - shown); break; }
+                                std::printf ("  · 第 %zu 条之前断过（%08u → %08u）\n",
+                                             r.at + 1, r.before, r.after);
+                                ++shown;
+                            }
+                            std::printf ("  （开机秒归零了：断崖两边不能直接相减。"
+                                         "下面说「重启前」都是那一次开机里的事）\n");
+                        }
+
                         if (runsLog.truncated)
                             std::printf ("--- 连着看（文件里 %zu 次，这里看最近 %zu 次）---\n",
                                          runsLog.fileCount, runsLog.entries.size ());
@@ -724,11 +744,15 @@ int main (int argc, char **argv)
                             const audit::Streak s = audit::runStreak (runsLog, n);
                             if (!audit::streakWorthTelling (s)) continue;
                             ++told;
-                            // M50：这句话缺一个时间 —— 「连续坏 4 次」是刚坏的，还是坏了三天？
+                            // M50/M51：这句话缺一个时间 —— 「连续坏 4 次」是刚坏的，还是三天前？
                             const audit::LastMove mv = audit::runLastMove (runsLog, n);
-                            const std::string when =
-                                mv.found ? " " + doip::timewords::movedAtWords (roundSec, mv.sec)
-                                         : std::string ();
+                            const audit::When     wt = audit::whenChanged (runsLog, mv, roundSec);
+                            std::string when;
+                            if (wt.known)
+                            {
+                                when = " —— " + wt.text;
+                                if (!wt.note.empty ()) when += "（" + wt.note + "）";
+                            }
                             if (s.count >= 2)
                                 std::printf ("  · %s：连续 %d 次%s%s\n", n.c_str (), s.count,
                                              audit::runClassName (s.kind), when.c_str ());
