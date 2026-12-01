@@ -62,11 +62,13 @@ T $r"; done
 runline() {
     local seq="$1" sec="$2"; shift 2
     local b
-    b="R $(printf '%04d' "$seq") $(printf '%08d' "$sec")"
+    b="R $(printf '%04d' "$((10#$seq))") $(printf '%08d' "$((10#$sec))")"
     local c
     for c in "$@"; do b="$b $c"; done
     printf '%s %s\n' "$b" "$(printf '%s' "$b" | sha256sum | cut -c1-8)"
 }
+
+cksec() { awk '$1=="C"{print $3; exit}' "$1"; }
 
 mkhist() {
     local out="$1"; shift
@@ -152,7 +154,8 @@ echo "=== 段三：漏记这台 vs 多记那台，分开说 ==="
 # ============================================================================
 cp "$BASE_CK" "$TMP/ck3.txt"
 # 历史最后一行：车A 222（与便条的 000 冲突）、车B 000（对得上）、车D 000（便条里没有）
-mkhist "$TMP/r3.txt" "$(runline 1 23720 '车A:222' '车B:000' '车D:000')"
+S3=$(cksec "$TMP/ck3.txt")
+mkhist "$TMP/r3.txt" "$(runline 1 "$S3" '车A:222' '车B:000' '车D:000')"
 "$CK" --fleet "$F3" --key "$KEY1" --baseline "$TMP/ck3.txt" --save "$TMP/ck3.txt" \
       --runs "$TMP/r3.txt" > "$TMP/3.out" 2>&1
 ck "1" "$(grep -cF '· 车A：便条写 000，历史写 222' "$TMP/3.out")" "车A：状态冲突"

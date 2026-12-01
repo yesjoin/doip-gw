@@ -17,6 +17,11 @@
 //   只有便条（没开 --runs）或只有历史（没开 --baseline）→ 没有第二份，无从比对。
 //   这不是「一致」，是「没法验」——所以整段不打，不能写成「两份对得上」。
 //
+// ★ 只在两份指着「同一趟」时才比（M49）
+//   便条每趟都滚（心跳），历史只在变化时记（事件）。开了 --watch 之后，历史最后
+//   一行往往是几趟以前的那次变化，拿它和便条比会天天报「不一致」。秒是唯一能说明
+//   「这是哪一趟」的东西：同一趟写下去，两边同秒（doip_checkup 里一趟只取一次秒）。
+//
 // ★ 状态冲突和覆盖不同要分开说
 //   - 两份都有这台、三个字符不同  → 真矛盾：同一趟的结论被写成了两个样子
 //   - 便条有、历史最后一行没这台  → 上一次有一份没记全
@@ -78,8 +83,15 @@ inline RecordAgree checkRecords (const FleetCheckpoint &check, const RunLog &log
 {
     RecordAgree out;
     if (log.entries.empty ()) return out;   // 没有历史最后一行，无从比对
+    if (check.cars.empty ()) return out;    // 便条里没车，没有秒可比
 
     const RunEntry &last = log.entries.back ();
+
+    // ★ 只在两份指着「同一趟」时才比（M49）
+    //   便条每趟都滚（心跳），历史只在变化时记（事件）。开了 --watch 之后，
+    //   历史最后一行往往是几趟以前的那次变化 —— 拿它和便条比，每次都「不一致」，
+    //   天天误报。秒是唯一能说明「这是哪一趟」的东西：同一趟写下去，两边同秒。
+    if (last.sec != check.cars.front ().snap.sec) return out;
 
     for (const FleetLine &l : check.cars)
     {

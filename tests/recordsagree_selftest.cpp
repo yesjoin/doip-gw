@@ -40,6 +40,7 @@ static void ckEqS (const std::string &want, const std::string &got, const std::s
 static Snapshot snap (int l, int s, int e)
 {
     Snapshot x;
+    x.sec         = 100;   // M49：秒是「哪一趟」的凭据，两边得一样才比
     x.ledgerState = l;
     x.streamState = s;
     x.envState    = e;
@@ -59,7 +60,7 @@ static RunEntry entryOf (std::uint32_t seq, const std::vector<std::pair<std::str
 {
     RunEntry e;
     e.seq = seq;
-    e.sec = 100 + seq;
+    e.sec = 100;
     for (const auto &p : cells)
     {
         RunCell c;
@@ -159,8 +160,8 @@ int main ()
     {
         RunLog log;
         log.entries.push_back (entryOf (1, {{"车A", "000"}}));
-        const RecordAgree r = checkRecords (FleetCheckpoint (), log);
-        ckEqI (1, static_cast<long> (r.items.size ()), "D3 便条是空的 → 历史那台算 kind 2");
+        // M49 起：便条里没车就没有秒，判断不了「是不是同一趟」，所以不比
+        ck (checkRecords (FleetCheckpoint (), log).ok (), "D3 便条是空的 → 没有秒可比，不比");
     }
     {
         // ★ 只跟最后一行比：前面几行不一样不算
@@ -207,6 +208,33 @@ int main ()
         const RecordAgree r = checkRecords (c, log);
         ckEqS ("丙", r.items[0].name, "E5 同类按 UTF-8 字节序（丙 < 乙）");
         ckEqS ("乙", r.items[1].name, "E6 顺序可复现");
+    }
+
+    // ---------------------------------------------------------------- F
+    std::printf ("== F 不是同一趟就不比（M49）==\n");
+    {
+        FleetCheckpoint c;
+        addCar (c, "车A", 0, 0, 0);   // 便条的秒是 100
+        RunLog log;
+        log.entries.push_back (entryOf (1, {{"车A", "222"}}));
+        log.entries.back ().sec = 200;   // 历史记的是别的趟
+        const RecordAgree r = checkRecords (c, log);
+        ck (r.ok (), "F1 ★ 秒不同 → 不比（不是「一致」，是「不是同一趟」）");
+        ckEqI (0, r.compared, "F2 也不算「对上了」");
+    }
+    {
+        FleetCheckpoint c;
+        addCar (c, "车A", 0, 0, 0);
+        RunLog log;
+        log.entries.push_back (entryOf (1, {{"车A", "222"}}));   // 同为 100
+        const RecordAgree r = checkRecords (c, log);
+        ckEqI (1, static_cast<long> (r.items.size ()), "F3 秒相同 → 照常比（这里是冲突）");
+    }
+    {
+        FleetCheckpoint c;   // 便条里没车 → 没有秒
+        RunLog log;
+        log.entries.push_back (entryOf (1, {{"车A", "222"}}));
+        ck (checkRecords (c, log).ok (), "F4 便条空 → 没有秒可比，不比");
     }
 
     std::printf ("\n通过 %d 项，失败 %d 项\n", g_pass, g_fail);

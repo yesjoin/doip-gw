@@ -41,6 +41,7 @@
 #include "FlapWatch.h"
 #include "TrendStrip.h"
 #include "RecordsAgree.h"
+#include "RunChange.h"
 
 using namespace doip;
 
@@ -79,7 +80,8 @@ void usage (const char *me)
         "                    一次巡检追加一行：R 序号4 秒10 名字:状态3 ... 8hex（每行自带校验）\n"
         "                    ★ 只追加、不覆盖：整份 SUM 每写一次都要重写全文，那不叫历史。\n"
         "                    ★ 行坏了只丢那一行；序号缺号会报出来（删过行）。用 --runs 才记。\n"
-        "                    ★ 与 --watch 互斥：循环每 N 秒一条，几小时就把最近 64 次占满。\n"
+        "                    ★ 循环模式（--watch）下改成「变了才记」：三层状态与历史\n"
+        "                      最后一条一样就不写（便条照滚，那是心跳）。单趟照旧每次一条。\n"
         "      --fleet + --runs 还会打印「稳不稳」（M46）：时好时坏的车单独列一段。\n"
         "                    ★ 判据是「坏成 ≥ 2 段」不是「切换次数」：净 脏 脏 净 是一段\n"
         "                      故障修好了，不算来回；脏 净 脏 才报。\n"
@@ -436,17 +438,6 @@ int main (int argc, char **argv)
     // ---- 车队模式（M43 汇总 / M44 车队基线 / M45 历史）----
     if (!fleetPath.empty ())
     {
-        // --runs 只跟车队一起用：历史记的是「一次车队巡检一条」
-        if (!runsPath.empty () && watchSec > 0)
-        {
-            std::fprintf (stderr,
-                          "--runs 不能与 --watch 一起用：\n"
-                          "  历史是「一次巡检一条」，循环模式每 N 秒一条，几小时就把最近 %zu 次占满，\n"
-                          "  真正有用的「昨天 / 今天」全被挤掉。要留历史就别开循环。\n",
-                          audit::kRunKeep);
-            return 2;
-        }
-
         // 单台参数与车队模式混用是无意义的：清单里每台车的路径都在清单里。
         // 与其猜"你给的这个 --deny-ledger 是想给哪台车"，不如直接说清。
         if (!ledgerPath.empty () || !streamPath.empty () || !envelopePaths.empty ())
@@ -504,6 +495,9 @@ int main (int argc, char **argv)
             // 逐台跑：一台读不出来不拖累其他台（跟"逐层不早退"是同一个道理）
             std::vector<audit::FleetEntry> entries;
             audit::FleetCheckpoint        now;
+            // ★ 这一趟统一一个秒（M49）：便条与历史行必须记同一个「第几秒」，
+            //   否则 M48 拿秒判断「两份是不是指同一趟」时会因为跨秒边界而偶发失灵。
+            const std::uint32_t roundSec = static_cast<std::uint32_t> (deny::nowSec ());
             for (const audit::FleetRow &r : rows)
             {
                 Ctx fc;
@@ -513,6 +507,7 @@ int main (int argc, char **argv)
                 fc.key = key;
 
                 Outcome           o = runOnce (fc);
+                o.snap.sec = roundSec;
                 audit::FleetEntry fe;
                 fe.name = r.name;
                 fe.rep  = o.rep;
@@ -536,6 +531,7 @@ int main (int argc, char **argv)
             // 历史写不进去也强制全说，理由跟便条一样：这次没记上，趋势从此算不准。
             bool          runsOk    = true;
             bool          runsExist = false;
+            bool          runsRecorded = true;   // M49：这次有没有真记一条
             std::string   runsWhy;
             audit::RunLog runsLog;
             audit::RecordAgree recCheck;   // M48：两份记录的自洽校验（没有第二份就保持空）
@@ -555,7 +551,7 @@ int main (int argc, char **argv)
 
                     audit::RunEntry re;
                     audit::runNextSeq (runsLog, re.seq);
-                    re.sec = static_cast<std::uint32_t> (deny::nowSec ());
+                    re.sec = roundSec;   // 与便条同一个秒（M49）：两份记录才指得准同一趟
                     for (const audit::FleetLine &l : now.cars)
                     {
                         audit::RunCell cell;
@@ -568,10 +564,25 @@ int main (int argc, char **argv)
                         cell.state += audit::stateDigit (l.snap.envState);
                         re.cells.push_back (cell);
                     }
-                    if (audit::runAppend (runsPath, re, runsExist, runsWhy))
-                        runsLog.entries.push_back (re);   // 内存里补上，好算连续
+
+                    // ★ 变了才记（M49）：只在循环模式下启用。
+                    //   单趟跑一次就该留一条 —— 人想看的正是「我今天跑了几趟」；
+                    //   循环是一直在跑的，每 N 秒一条只会把窗口灌满同一个状态。
+                    //   判据是「与历史最后一行不同」，不是「与上一趟不同」：
+                    //   变过又变回去，不该记两条（那不是新事件）。
+                    const bool      inLoop  = watchSec > 0;
+                    const bool      changed = audit::worthRecording (runsLog, re);
+                    if (!inLoop || changed)
+                    {
+                        if (audit::runAppend (runsPath, re, runsExist, runsWhy))
+                            runsLog.entries.push_back (re);   // 内存里补上，好算连续
+                        else
+                            runsOk = false;
+                    }
                     else
-                        runsOk = false;
+                    {
+                        runsRecorded = false;
+                    }
                 }
             }
 
@@ -590,12 +601,17 @@ int main (int argc, char **argv)
 
             if (watchSec > 0 || quiet)
             {
+                // M49：记没记要写在运行日志里 —— 沉默档不打报告，
+                // 「历史为什么没长」只有这一行说得出来。
+                const char *rec = runsPath.empty ()     ? ""
+                                  : runsRecorded        ? ""
+                                                        : "（历史没记：跟最后一条一样）";
                 if (watchSec > 0)
-                    std::fprintf (stderr, "[watch] 第 %ld 趟：%s —— %s\n", round,
-                                  audit::speakName (say.speak), say.why.c_str ());
+                    std::fprintf (stderr, "[watch] 第 %ld 趟：%s —— %s%s\n", round,
+                                  audit::speakName (say.speak), say.why.c_str (), rec);
                 else
-                    std::fprintf (stderr, "[quiet] %s：%s\n", audit::speakName (say.speak),
-                                  say.why.c_str ());
+                    std::fprintf (stderr, "[quiet] %s：%s%s\n", audit::speakName (say.speak),
+                                  say.why.c_str (), rec);
             }
 
             if (say.speak != audit::Speak::Silence)
@@ -683,6 +699,9 @@ int main (int argc, char **argv)
                         std::printf ("--- 连着看 ---\n历史里只有这一次巡检（%s）\n"
                                      "  （这次记上了；下次跑才知道「是不是跟上次一样」）\n",
                                      runsPath.c_str ());
+                        if (!runsRecorded)
+                            std::printf ("  （这次没记：三层状态跟历史最后一条一样。"
+                                         "便条照滚过，那是心跳）\n");
                     }
                     else
                     {
@@ -715,8 +734,11 @@ int main (int argc, char **argv)
                                              audit::runClassName (s.kind),
                                              audit::runClassName (s.prevKind));
                         }
-                        if (told == 0)
+                        if (told == 0 && runsRecorded)
                             std::printf ("  （没有哪台车跟上次不一样，也没有连续 2 次以上的老问题）\n");
+                        if (!runsRecorded)
+                            std::printf ("  （这次没记：三层状态跟历史最后一条一样。"
+                                         "下面这几段都按历史算，不含这次；便条照滚过）\n");
                         if (runsLog.missing > 0)
                             std::printf ("  ★ 历史里有 %zu 处序号缺号 —— 有人删过行，"
                                          "「连续几次」可能因此少算\n",
