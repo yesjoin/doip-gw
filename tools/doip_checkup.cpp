@@ -45,6 +45,7 @@
 #include "TimeWords.h"
 #include "RestartMark.h"
 #include "SegmentTime.h"
+#include "WallClock.h"
 
 using namespace doip;
 
@@ -555,6 +556,9 @@ int main (int argc, char **argv)
                     audit::RunEntry re;
                     audit::runNextSeq (runsLog, re.seq);
                     re.sec = roundSec;   // 与便条同一个秒（M49）：两份记录才指得准同一趟
+                    // M53：新文件写 v2（带墙钟）；老文件沿用它的版本，不偷偷升级格式
+                    const bool writeV2 = !runsExist || runsLog.v2;
+                    if (writeV2) re.wall = static_cast<std::uint64_t> (std::time (nullptr));
                     for (const audit::FleetLine &l : now.cars)
                     {
                         audit::RunCell cell;
@@ -577,7 +581,7 @@ int main (int argc, char **argv)
                     const bool      changed = audit::worthRecording (runsLog, re);
                     if (!inLoop || changed)
                     {
-                        if (audit::runAppend (runsPath, re, runsExist, runsWhy))
+                        if (audit::runAppend (runsPath, re, runsExist, runsWhy, writeV2))
                             runsLog.entries.push_back (re);   // 内存里补上，好算连续
                         else
                             runsOk = false;
@@ -747,7 +751,10 @@ int main (int argc, char **argv)
                             ++told;
                             // M50/M51：这句话缺一个时间 —— 「连续坏 4 次」是刚坏的，还是三天前？
                             const audit::LastMove mv = audit::runLastMove (runsLog, n);
-                            const audit::When     wt = audit::whenChanged (runsLog, mv, roundSec);
+                            const audit::When     wt = audit::whenChanged (
+                                runsLog, mv, roundSec,
+                                runsLog.hasWall () ? static_cast<std::uint64_t> (std::time (nullptr))
+                                                   : wallclock::kWallUnknown);
                             std::string when;
                             if (wt.known)
                             {

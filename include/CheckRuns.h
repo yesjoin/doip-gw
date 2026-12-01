@@ -96,8 +96,10 @@ struct RunCell
 
 struct RunEntry
 {
-    std::uint32_t        seq = 0;
-    std::uint32_t        sec = 0;
+    std::uint32_t seq  = 0;
+    std::uint32_t sec  = 0;   // 开机秒（M45 起）
+    std::uint64_t wall = 0;   // 墙钟 epoch 秒（M53 起；v1 历史是 0 = 没记）
+
     std::vector<RunCell> cells;
 
     int classOf (const std::string &name) const
@@ -123,28 +125,56 @@ struct RunLog
     std::size_t           missing   = 0;  // 序号缺号数（有人删过行）
     std::size_t           fileCount = 0;  // 文件里一共有几行（含被截掉的）
     bool                  truncated = false;
+    bool                  v2        = false;   // 这份历史带不带墙钟（M53）
 
     bool empty () const { return entries.empty (); }
     const RunEntry *last () const { return entries.empty () ? nullptr : &entries.back (); }
+
+    // 这份历史认不认「几点」：v2 才有墙钟列
+    bool hasWall () const
+    {
+        if (!v2) return false;
+        for (const RunEntry &e : entries)
+            if (e.wall != 0) return true;
+        return false;
+    }
 };
 
+// 墙钟是 10 位十进制（epoch 秒到 2286 年），不远超 12 位够用。
+// ⚠ 不能直接复用 deny::parseDec —— 那个是 M33 账本的规矩，**限 8 位**，
+//   喂 10 位的墙钟会一声不响地返回 false（M53 踩过，表现为「读不出来但不说原因」）。
+inline bool parseWallDec (const std::string &s, std::uint64_t &out)
+{
+    out = 0;
+    if (s.empty () || s.size () > 12) return false;
+    for (char c : s)
+    {
+        if (c < '0' || c > '9') return false;
+        out = out * 10 + static_cast<std::uint64_t> (c - '0');
+    }
+    return true;
+}
+
 // ---- 一行 ----
-//   R <序号4> <秒8> <名字:状态3> <名字:状态3> ... <8hex>
+//   v1:  R <序号4> <秒8> <名字:状态3> ... <8hex>
+//   v2:  R <序号4> <秒8> <墙钟10> <名字:状态3> ... <8hex>      ← M53
 //   行尾 8hex = sha256(行前缀) 前 8 位
-inline std::string runLineBody (const RunEntry &e)
+inline std::string runLineBody (const RunEntry &e, bool v2 = false)
 {
     std::string b = "R " + pad (e.seq, 4) + " " + pad (e.sec, 8);
+    if (v2) b += " " + std::to_string (e.wall);
     for (const RunCell &c : e.cells) b += " " + c.name + ":" + c.state;
     return b;
 }
 
-inline std::string runLineText (const RunEntry &e)
+inline std::string runLineText (const RunEntry &e, bool v2 = false)
 {
-    const std::string b = runLineBody (e);
+    const std::string b = runLineBody (e, v2);
     return b + " " + Sha256::hex (Sha256::ofText (b)).substr (0, 8) + "\n";
 }
 
-inline bool runParseLine (const std::string &line, RunEntry &out, std::string &why)
+inline bool runParseLine (const std::string &line, RunEntry &out, std::string &why,
+                          bool v2 = false)
 {
     out = RunEntry ();
     why.clear ();
@@ -186,7 +216,20 @@ inline bool runParseLine (const std::string &line, RunEntry &out, std::string &w
     }
     out.seq = static_cast<std::uint32_t> (seq);
     out.sec = static_cast<std::uint32_t> (sec);
-    for (std::size_t i = 3; i + 1 < parts.size (); ++i)
+
+    std::size_t firstCar = 3;
+    if (v2)
+    {
+        std::uint64_t wall = 0;
+        if (parts.size () < 5 || !parseWallDec (parts[3], wall))
+        {
+            why = "历史行是 v2（带墙钟），但墙钟那一列不是十进制";
+            return false;
+        }
+        out.wall = wall;
+        firstCar = 4;
+    }
+    for (std::size_t i = firstCar; i + 1 < parts.size (); ++i)
     {
         const std::size_t colon = parts[i].rfind (':');
         if (colon == std::string::npos || colon == 0 || parts[i].size () - colon - 1 != 3)
@@ -234,18 +277,19 @@ inline bool runParse (const std::string &text, RunLog &out, std::string &why)
         why = "历史文件是空的";
         return false;
     }
-    if (lines[0] != "DOIPRUNS 1")
+    if (lines[0] != "DOIPRUNS 1" && lines[0] != "DOIPRUNS 2")
     {
-        why = "历史文件版本行不对（要 DOIPRUNS 1）";
+        why = "历史文件版本行不对（要 DOIPRUNS 1 或 2）";
         return false;
     }
+    out.v2 = lines[0] == "DOIPRUNS 2";
 
     std::vector<RunEntry> all;
     for (std::size_t i = 1; i < lines.size (); ++i)
     {
         RunEntry    e;
         std::string w;
-        if (!runParseLine (lines[i], e, w))
+        if (!runParseLine (lines[i], e, w, out.v2))
         {
             ++out.badLines;   // 一行坏了只丢这一行 —— 追加式流水必须这样
             continue;
@@ -302,7 +346,10 @@ inline bool runNextSeq (const RunLog &log, std::uint32_t &next)
 }
 
 // 追加一行。文件不存在就先写头行 —— 追加式的好处是永远不用重写已有内容。
-inline bool runAppend (const std::string &path, const RunEntry &e, bool fileExists, std::string &why)
+// v2 是 M53 的格式（多一列墙钟）。老文件（v1）继续按 v1 追加：
+// **升级格式要重写全文，那是人换个新文件的事，程序不替人做决定。**
+inline bool runAppend (const std::string &path, const RunEntry &e, bool fileExists,
+                       std::string &why, bool v2 = false)
 {
     std::FILE *f = std::fopen (path.c_str (), fileExists ? "ab" : "wb");
     if (f == nullptr)
@@ -311,8 +358,8 @@ inline bool runAppend (const std::string &path, const RunEntry &e, bool fileExis
         return false;
     }
     std::string out;
-    if (!fileExists) out = "DOIPRUNS 1\n";
-    out += runLineText (e);
+    if (!fileExists) out = v2 ? "DOIPRUNS 2\n" : "DOIPRUNS 1\n";
+    out += runLineText (e, v2);
     const bool ok = std::fwrite (out.data (), 1, out.size (), f) == out.size () &&
                     std::fflush (f) == 0;
     std::fclose (f);

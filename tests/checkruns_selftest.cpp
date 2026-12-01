@@ -1,7 +1,7 @@
 // ============================================================================
 // checkruns_selftest.cpp —— M45：巡检历史（这台是第一次坏，还是坏了三天）
 //
-// 分八组，共 75 项：
+// 分九组，共 83 项：
 //   A 行格式与往返（9）
 //   B 一行坏了只丢那一行（8）
 //   C 整份：头行、序号、缺号（9）
@@ -10,6 +10,7 @@
 //   F 该不该说（9）
 //   G 与车队接口（5）
 //   H 上次变是什么时候（9，M50）
+//   I 墙钟（8，M53）
 // ============================================================================
 #include <cstdio>
 #include <string>
@@ -304,6 +305,35 @@ int main ()
         const RunEntry only = run (1, 77, {{"车A", "000"}});
         full.entries.push_back (only);
         ckEqI (77, static_cast<long> (only.sec), "H9 变化点带的是那一趟的原始秒（由 M50 换成话）");
+    }
+
+    std::printf ("== I 墙钟（v2 格式，M53）==\n");
+    {
+        RunEntry e = run (7, 4242, {{"车A", "020"}});
+        e.wall     = 1764512400ull;
+        const std::string raw  = runLineText (e, true);
+        const std::string line = raw.substr (0, raw.size () - 1);   // 去掉尾换行
+        ck (line.rfind ("R 0007 00004242 1764512400 ", 0) == 0,
+            "I1 ★ v2 行在秒后面多一列墙钟");
+        RunEntry back;
+        std::string w;
+        ck (runParseLine (line, back, w, true), "I2 v2 行读得回来：" + w);
+        ck (back.wall == 1764512400ull, "I3 ★ 墙钟原样回来");
+
+        const std::string text = "DOIPRUNS 2\n" + runLineText (run (1, 100, {{"车A", "000"}}), false);
+        RunLog log;
+        ck (!runParse (text, log, w), "I4 ★ v2 头行配 v1 行 → 整份不认（宁可不读，不猜）");
+
+        RunLog v1;
+        ck (runParse ("DOIPRUNS 1\n" + runLineText (run (1, 100, {{"车A", "000"}}), false), v1, w),
+            "I5 v1 老文件照旧读得进");
+        ck (!v1.v2 && v1.entries.size () == 1 && v1.entries[0].wall == 0,
+            "I6 ★ v1 读进来 wall 是 0（没记，不是 0 点）");
+
+        RunLog v2;
+        ck (runParse ("DOIPRUNS 2\n" + line, v2, w) && v2.v2 && v2.hasWall (),
+            "I7 v2 文件 hasWall 为真");
+        ck (!v1.hasWall (), "I8 ★ v1 文件 hasWall 为假（这才是「说不说几点」的开关）");
     }
 
     std::printf ("\n通过 %d 项，失败 %d 项\n", g_pass, g_fail);

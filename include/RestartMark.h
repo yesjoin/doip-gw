@@ -28,6 +28,7 @@
 #include <string>
 #include <vector>
 #include "CheckRuns.h"
+#include "WallClock.h"
 #include "TimeWords.h"
 
 namespace doip
@@ -110,7 +111,21 @@ inline std::string dropTrailingQian (const std::string &s)
     return s;
 }
 
-inline When whenChanged (const RunLog &log, const LastMove &mv, std::uint32_t now)
+inline std::uint64_t wallOfSec (const RunLog &log, std::uint32_t sec)
+{
+    for (std::size_t i = log.entries.size (); i-- > 0;)
+        if (log.entries[i].sec == sec) return log.entries[i].wall;
+    return wallclock::kWallUnknown;
+}
+
+// M53：多给一个 nowWall。给了墙钟，**跨重启也能算真实间隔** ——
+// 这正是「开机秒只活在这一次开机里」的解药：
+//   跨段 + 有墙钟 → 「3 天前变的（11 月 28 日 14:20）」+ 注里说重启过几次
+//   跨段 + 没墙钟 → 原样「重启前 12 分钟变的」（M51 的说法，仍然是对的）
+//   同段 + 有墙钟 → 相对量照旧，括号里补一个绝对时刻
+//   墙钟不可信（比现在还晚）→ 退回 M51 的说法，不硬算
+inline When whenChanged (const RunLog &log, const LastMove &mv, std::uint32_t now,
+                         std::uint64_t nowWall = wallclock::kWallUnknown)
 {
     When w;
     if (!mv.found) return w;
@@ -119,20 +134,39 @@ inline When whenChanged (const RunLog &log, const LastMove &mv, std::uint32_t no
     const std::size_t e   = epochOfSec (t, log, mv.sec);
     const std::size_t nowE = t.epochCount () - 1;
 
+    const std::uint64_t mvWall = wallOfSec (log, mv.sec);
+    const bool          hasW   = mvWall != wallclock::kWallUnknown &&
+                        nowWall != wallclock::kWallUnknown;
+
     w.known = true;
     if (e == nowE)
     {
         w.text = timewords::agoWords (now, mv.sec) + "变的";
+        if (hasW) w.note = wallclock::clockText (mvWall, nowWall);
         return w;
     }
 
-    // 跨了重启：只报「那一次开机里，距它结束还有多久」
+    const std::size_t n = nowE - e;
+
+    // 有墙钟：跨重启也算得出真实间隔
+    if (hasW)
+    {
+        const std::string a = wallclock::wallAgoWords (nowWall, mvWall);
+        if (a.rfind ("时钟", 0) != 0 && a != "不知道几点")
+        {
+            w.text = a + "变的";
+            w.note = wallclock::clockText (mvWall, nowWall) + "，那之后重启过 " +
+                     std::to_string (n) + " 次";
+            return w;
+        }
+    }
+
+    // 跨了重启（且没有可信墙钟）：只报「那一次开机里，距它结束还有多久」
     const std::uint32_t tail = t.epochTail (e, log);
     const std::uint32_t d    = (tail >= mv.sec) ? tail - mv.sec : 0;
     if (d <= 10) w.text = "重启前那一趟变的";
     else         w.text = "重启前 " + dropTrailingQian (timewords::agoWords (tail, mv.sec)) + "变的";
 
-    const std::size_t n = nowE - e;
     w.note = "那之后重启过 " + std::to_string (n) + " 次";
     return w;
 }
