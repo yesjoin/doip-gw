@@ -70,6 +70,46 @@ inline std::string clockText (std::uint64_t wall, std::uint64_t nowWall)
     return buf;
 }
 
+// epoch 秒 → 「11 月 30 日 14:20」，**按 offSec 那个时区**（M56）。
+//
+// ★ 为什么不能继续用 localtime
+//   墙钟列里存的是「记的时候本机的墙上时间」。历史是在 UTC+8 记的，
+//   现在人在 UTC+0 打开报告，localtime 会把它算成 08:27 —— 少说了 8 小时。
+//   所以：把墙钟当 UTC 秒，加上 offSec，再用 gmtime 拆 —— 得到「那个时区此刻的表盘」。
+//   不用 localtime，是因为它只会用「本机现在这个时区」。
+inline std::string clockTextIn (std::uint64_t wall, std::uint64_t nowWall, int offSec)
+{
+    if (wall == kWallUnknown) return "不知道几点";
+
+    const long long   shifted = static_cast<long long> (wall) + offSec;
+    const std::time_t t       = static_cast<std::time_t> (shifted);
+    std::tm           tm{};
+#if defined(_WIN32)
+    if (gmtime_s (&tm, &t) != 0) return "不知道几点";
+#else
+    if (gmtime_r (&t, &tm) == nullptr) return "不知道几点";
+#endif
+    char    buf[64];
+    std::tm nowTm{};
+    if (nowWall != kWallUnknown)
+    {
+        const long long   ns = static_cast<long long> (nowWall) + offSec;
+        const std::time_t nt = static_cast<std::time_t> (ns);
+#if defined(_WIN32)
+        gmtime_s (&nowTm, &nt);
+#else
+        gmtime_r (&nt, &nowTm);
+#endif
+    }
+    if (nowWall != kWallUnknown && nowTm.tm_year == tm.tm_year)
+        std::snprintf (buf, sizeof buf, "%d 月 %d 日 %02d:%02d", tm.tm_mon + 1, tm.tm_mday,
+                       tm.tm_hour, tm.tm_min);
+    else
+        std::snprintf (buf, sizeof buf, "%d 年 %d 月 %d 日 %02d:%02d", tm.tm_year + 1900,
+                       tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min);
+    return buf;
+}
+
 // 墙钟说的「多久以前」。和 M50 的 agoWords 段落一样，但走的是墙钟这条轴。
 //   0           没记（v1）
 //   比现在晚     时钟对不上
@@ -98,6 +138,16 @@ inline std::string wallWhen (std::uint64_t nowWall, std::uint64_t wall)
     const std::string c = clockText (wall, nowWall);
     if (a == "刚刚") return "刚刚";
     if (a.rfind ("时钟", 0) == 0 || a == "一年多以前") return a + "（" + c + "）";
+    return a + "（" + c + "）";
+}
+
+// 同上，但绝对时刻按 offSec 那个时区说（M56）。
+inline std::string wallWhenIn (std::uint64_t nowWall, std::uint64_t wall, int offSec)
+{
+    if (wall == kWallUnknown) return "不知道几点";
+    const std::string a = wallAgoWords (nowWall, wall);
+    const std::string c = clockTextIn (wall, nowWall, offSec);
+    if (a == "刚刚") return "刚刚";
     return a + "（" + c + "）";
 }
 

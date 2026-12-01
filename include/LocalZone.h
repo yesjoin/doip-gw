@@ -78,6 +78,18 @@ inline std::string headLine (int offSec, bool known)
     return "（下面所有时刻都是这台机器的本地时间，此刻 " + zoneWords (offSec) + "）";
 }
 
+// 历史头行记的时区跟本机现在不一样时，开局补一句（M56）。
+// 必须说清两件事：①哪个是记的时候的、哪个是现在的；②下面的时刻按哪个解释。
+// 第二件最要紧 —— 不说，人就以为下面已经按现在的时区换算过了。
+// 只写时区名（UTC+8 / UTC+0），不带「快多少」—— 那一句抬头行里已经说过了。
+inline std::string zoneMismatchLine (int histOff, int nowOff)
+{
+    return "（这份历史是 " + zoneText (histOff) + " 记的，这台机器现在是 " + zoneText (nowOff) +
+           "：中间改过时区 —— 「时钟」段若报一跳，量正好差这么多，多半就是它；"
+           "下面的时刻仍按 " +
+           zoneText (histOff) + " 解释）";
+}
+
 // 取这台机器此刻的时区偏移。取不到就返回 false，让调用方去说「没取到」。
 //
 // tm_gmtoff 是 glibc / musl / macOS / BSD 的扩展（POSIX 不是），CMakeLists 里

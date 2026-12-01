@@ -125,7 +125,8 @@ inline std::uint64_t wallOfSec (const RunLog &log, std::uint32_t sec)
 //   同段 + 有墙钟 → 相对量照旧，括号里补一个绝对时刻
 //   墙钟不可信（比现在还晚）→ 退回 M51 的说法，不硬算
 inline When whenChanged (const RunLog &log, const LastMove &mv, std::uint32_t now,
-                         std::uint64_t nowWall = wallclock::kWallUnknown)
+                         std::uint64_t nowWall = wallclock::kWallUnknown,
+                         int           offSec  = 0)
 {
     When w;
     if (!mv.found) return w;
@@ -142,7 +143,7 @@ inline When whenChanged (const RunLog &log, const LastMove &mv, std::uint32_t no
     if (e == nowE)
     {
         w.text = timewords::agoWords (now, mv.sec) + "变的";
-        if (hasW) w.note = wallclock::clockText (mvWall, nowWall);
+        if (hasW) w.note = wallclock::clockTextIn (mvWall, nowWall, offSec);
         return w;
     }
 
@@ -155,7 +156,7 @@ inline When whenChanged (const RunLog &log, const LastMove &mv, std::uint32_t no
         if (a.rfind ("时钟", 0) != 0 && a != "不知道几点")
         {
             w.text = a + "变的";
-            w.note = wallclock::clockText (mvWall, nowWall) + "，那之后重启过 " +
+            w.note = wallclock::clockTextIn (mvWall, nowWall, offSec) + "，那之后重启过 " +
                      std::to_string (n) + " 次";
             return w;
         }

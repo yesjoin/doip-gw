@@ -541,6 +541,10 @@ int main (int argc, char **argv)
             std::string   runsWhy;
             audit::RunLog runsLog;
             audit::RecordAgree recCheck;   // M48：两份记录的自洽校验（没有第二份就保持空）
+            // M56：这份历史的「几点」该按哪个时区说 —— 头行记了就按它，没记就按本机现在这个。
+            int        curOff      = 0;
+            const bool curOffKnown = zone::localOffset (curOff);
+            int        histZone    = curOffKnown ? curOff : 0;
             if (!runsPath.empty ())
             {
                 if (!audit::runLoad (runsPath, runsLog, runsExist, runsWhy))
@@ -549,6 +553,9 @@ int main (int argc, char **argv)
                 }
                 else
                 {
+                    // M56：头行记了时区就按它解释这份历史（人在别的时区打开也说得对）
+                    if (runsLog.zoneKnown) histZone = runsLog.zoneSec;
+
                     // ---- 两份记录对得上吗（M48）：必须在 append 之前比 ----
                     // 此刻 runsLog 的最后一行还是「上一趟」，与便条指的是同一趟；
                     // append 之后再比就成了「这次 vs 上次」，永远不等。
@@ -583,7 +590,10 @@ int main (int argc, char **argv)
                     const bool      changed = audit::worthRecording (runsLog, re);
                     if (!inLoop || changed)
                     {
-                        if (audit::runAppend (runsPath, re, runsExist, runsWhy, writeV2))
+                        // M56：新建文件时把头行的时区写上（老文件不改头 —— 追加式，不重写）
+                        const int headZone = curOffKnown ? curOff : audit::kZoneUnset;
+                        if (audit::runAppend (runsPath, re, runsExist, runsWhy, writeV2,
+                                              headZone))
                             runsLog.entries.push_back (re);   // 内存里补上，好算连续
                         else
                             runsOk = false;
@@ -633,11 +643,13 @@ int main (int argc, char **argv)
                     // M55：这份报告里每个时刻都是本地时间 —— 标一次，标在开头管全篇。
                     // 只在真有时刻可说时才标（没 --runs 或历史还没记过墙钟，标了也是噪音）。
                     // 取不到偏移就明说没取到，不假装 UTC（差 25 小时的话比不标更坏）。
+                    // M56：历史头行记的时区跟本机现在不一样 → 明说，并说清按哪个解释。
                     if (!runsPath.empty () && runsLog.v2 && !runsLog.empty ())
                     {
-                        int  off   = 0;
-                        const bool gotOff = zone::localOffset (off);
-                        std::printf ("  %s\n", zone::headLine (off, gotOff).c_str ());
+                        std::printf ("  %s\n", zone::headLine (curOff, curOffKnown).c_str ());
+                        if (runsLog.zoneKnown && curOffKnown && runsLog.zoneSec != curOff)
+                            std::printf ("  %s\n",
+                                         zone::zoneMismatchLine (runsLog.zoneSec, curOff).c_str ());
                     }
                     for (std::size_t i = 0; i < fs.entries.size (); ++i)
                     {
@@ -766,8 +778,10 @@ int main (int argc, char **argv)
                                                                    cs.jumps.size () - shown); break; }
                                     std::printf ("  · 第 %zu 条之前：%s → %s，%s",
                                                  j.at + 1,
-                                                 wallclock::clockText (j.before, j.after).c_str (),
-                                                 wallclock::clockText (j.after, j.after).c_str (),
+                                                 wallclock::clockTextIn (j.before, j.after, histZone)
+                                                     .c_str (),
+                                                 wallclock::clockTextIn (j.after, j.after, histZone)
+                                                     .c_str (),
                                                  audit::jumpWords (j).c_str ());
                                     if (j.acrossRestart) std::printf ("（这一跳跨在重启上）");
                                     std::printf ("\n");
@@ -801,7 +815,8 @@ int main (int argc, char **argv)
                             const audit::When     wt = audit::whenChanged (
                                 runsLog, mv, roundSec,
                                 runsLog.hasWall () ? static_cast<std::uint64_t> (std::time (nullptr))
-                                                   : wallclock::kWallUnknown);
+                                                   : wallclock::kWallUnknown,
+                                histZone);
                             std::string when;
                             if (wt.known)
                             {

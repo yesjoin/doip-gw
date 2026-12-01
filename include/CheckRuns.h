@@ -126,6 +126,10 @@ struct RunLog
     std::size_t           fileCount = 0;  // 文件里一共有几行（含被截掉的）
     bool                  truncated = false;
     bool                  v2        = false;   // 这份历史带不带墙钟（M53）
+    // M56：这份历史是在哪个时区记的（头行 TZ=）。没有就是不知道 ——
+    // 不知道就按「本机现在这个时区」解释，那是老行为。
+    bool                  zoneKnown = false;
+    int                   zoneSec   = 0;
 
     bool empty () const { return entries.empty (); }
     const RunEntry *last () const { return entries.empty () ? nullptr : &entries.back (); }
@@ -250,6 +254,76 @@ inline bool runParseLine (const std::string &line, RunEntry &out, std::string &w
     return true;
 }
 
+// ---- 头行（M56）----
+//   DOIPRUNS 1
+//   DOIPRUNS 2
+//   DOIPRUNS 2 TZ=<秒偏移>      ← 这份历史是在哪个时区记的
+//
+// ★ 为什么不升 v3
+//   行格式一个字没变，只是多了一条「解码钥匙」：墙钟列里存的还是本地时间，
+//   TZ 告诉后来的人「这个本地时间是哪儿的本地时间」。
+//   升版本会让已有的每一份 v2 都变成「老格式」，代价远大于收益。
+//
+// ★ TZ 缺了不猜
+//   老 v2 文件没有 TZ —— 那就是「不知道当时在哪个时区」，
+//   按本机现在这个时区解释（M53/M54 的老行为），并且报告里明说。
+inline bool parseHead (const std::string &line, bool &v2, bool &zoneKnown, int &zoneSec,
+                       std::string &why)
+{
+    v2        = false;
+    zoneKnown = false;
+    zoneSec   = 0;
+
+    if (line == "DOIPRUNS 1") return true;
+    if (line == "DOIPRUNS 2")
+    {
+        v2 = true;
+        return true;
+    }
+
+    static const std::string k2 = "DOIPRUNS 2 TZ=";
+    if (line.rfind (k2, 0) == 0)
+    {
+        const std::string num = line.substr (k2.size ());
+        if (num.empty () || num.size () > 7)
+        {
+            why = "历史文件版本行里的时区写坏了（要 TZ=<秒偏移>）";
+            return false;
+        }
+        std::size_t i   = 0;
+        bool        neg = false;
+        if (num[0] == '-') { neg = true; i = 1; }
+        if (i >= num.size ())
+        {
+            why = "历史文件版本行里的时区写坏了（只有一个负号）";
+            return false;
+        }
+        long v = 0;
+        for (; i < num.size (); ++i)
+        {
+            if (num[i] < '0' || num[i] > '9')
+            {
+                why = "历史文件版本行里的时区不是十进制";
+                return false;
+            }
+            v = v * 10 + (num[i] - '0');
+            // ±14 小时是现实时区的上限（UTC+14 基里巴斯）；留到 100000 只为挡住胡说
+            if (v > 100000)
+            {
+                why = "历史文件版本行里的时区大得不像时区";
+                return false;
+            }
+        }
+        v2        = true;
+        zoneKnown = true;
+        zoneSec   = static_cast<int> (neg ? -v : v);
+        return true;
+    }
+
+    why = "历史文件版本行不对（要 DOIPRUNS 1 / 2 / 2 TZ=…）";
+    return false;
+}
+
 // ---- 整份 ----
 //   DOIPRUNS 1
 //   R ...
@@ -277,12 +351,9 @@ inline bool runParse (const std::string &text, RunLog &out, std::string &why)
         why = "历史文件是空的";
         return false;
     }
-    if (lines[0] != "DOIPRUNS 1" && lines[0] != "DOIPRUNS 2")
-    {
-        why = "历史文件版本行不对（要 DOIPRUNS 1 或 2）";
-        return false;
-    }
-    out.v2 = lines[0] == "DOIPRUNS 2";
+    bool v2 = false;
+    if (!parseHead (lines[0], v2, out.zoneKnown, out.zoneSec, why)) return false;
+    out.v2 = v2;
 
     std::vector<RunEntry> all;
     for (std::size_t i = 1; i < lines.size (); ++i)
@@ -348,8 +419,13 @@ inline bool runNextSeq (const RunLog &log, std::uint32_t &next)
 // 追加一行。文件不存在就先写头行 —— 追加式的好处是永远不用重写已有内容。
 // v2 是 M53 的格式（多一列墙钟）。老文件（v1）继续按 v1 追加：
 // **升级格式要重写全文，那是人换个新文件的事，程序不替人做决定。**
+//
+// M56：新文件的头行带上记的时候的时区（TZ=秒偏移）。zoneSec 传 kZoneUnset
+// （或者不知道）就不带 —— 宁可不知道，也不编一个。
+inline constexpr int kZoneUnset = -999999;
+
 inline bool runAppend (const std::string &path, const RunEntry &e, bool fileExists,
-                       std::string &why, bool v2 = false)
+                       std::string &why, bool v2 = false, int zoneSec = kZoneUnset)
 {
     std::FILE *f = std::fopen (path.c_str (), fileExists ? "ab" : "wb");
     if (f == nullptr)
@@ -358,7 +434,12 @@ inline bool runAppend (const std::string &path, const RunEntry &e, bool fileExis
         return false;
     }
     std::string out;
-    if (!fileExists) out = v2 ? "DOIPRUNS 2\n" : "DOIPRUNS 1\n";
+    if (!fileExists)
+    {
+        if (!v2) out = "DOIPRUNS 1\n";
+        else if (zoneSec == kZoneUnset) out = "DOIPRUNS 2\n";
+        else out = "DOIPRUNS 2 TZ=" + std::to_string (zoneSec) + "\n";
+    }
     out += runLineText (e, v2);
     const bool ok = std::fwrite (out.data (), 1, out.size (), f) == out.size () &&
                     std::fflush (f) == 0;

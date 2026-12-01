@@ -118,8 +118,8 @@ echo "=== 段一：新文件写 v2（多一列墙钟）==="
 R1="$TMP/r1.txt"
 "$CK" --fleet "$F1" --key "$KEY1" --runs "$R1" > "$TMP/1.out" 2>&1
 ck "0" "$?" "跑得动"
-ck "1" "$(head -1 "$R1" | grep -qxF 'DOIPRUNS 2' && echo 1 || echo 0)" \
-    "★ 新文件头行是 DOIPRUNS 2"
+ck "1" "$(head -1 "$R1" | grep -qE '^DOIPRUNS 2( TZ=-?[0-9]+)?$' && echo 1 || echo 0)" \
+    "★ 新文件头行是 DOIPRUNS 2（M56 起还带 TZ=）"
 ck "6" "$(tail -1 "$R1" | awk '{print NF}')" \
     "★ 行里有 6 段（R/序号/秒/墙钟/车A:状态/校验）"
 ck "1" "$(awk 'NR==2 {exit !($4 > 1000000000 && $4 < 4000000000)}' "$R1" && echo 1 || echo 0)" \
