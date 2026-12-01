@@ -6,7 +6,7 @@
 //   **墙钟往回退**（跨重启，因为关机多久不知道，突进不判）
 // 这两条不是一回事，容易写成一个。
 //
-// 分五组，共 24 项。
+// 分七组，共 34 项。
 // ============================================================================
 #include <cstdio>
 #include <string>
@@ -157,6 +157,27 @@ int main ()
         two.entries.push_back (entry (1, 100, 1764512400ull));
         two.entries.push_back (entry (2, 130, 1764512430ull));
         ck (scanClockJumps (two).enough, "F3 两条就判得了");
+    }
+
+    std::printf ("== G 这一跳像不像改时区（M58）==\n");
+    {
+        ClockJump j;
+        j.delta = -28800;   // 往回 8 小时
+        ck (jumpLooksLikeZone (j, 8 * 3600, 0), "G1 ★ 历史 +8、现在 UTC，往回 8 小时正好是时区差");
+        ck (!jumpLooksLikeZone (j, 0, 0), "G2 ★ 两边同一个时区：没有时区差可比，不认");
+        ck (!jumpLooksLikeZone (j, 5 * 3600, 0), "G3 差 5 小时 → 不是 8 小时的时区差，不认");
+        ClockJump k;
+        k.delta = 28800;   // 往前 8 小时
+        ck (jumpLooksLikeZone (k, 0, 8 * 3600), "G4 换回来也是：现在 +8、历史 UTC，往前 8 小时");
+        ClockJump m;
+        m.delta = -28859;   // 差 59 秒（校表抖动）
+        ck (jumpLooksLikeZone (m, 8 * 3600, 0), "G5 差 59 秒仍算「像」（在 60 秒抖动内）");
+        ClockJump n;
+        n.delta = -28921;   // 差 121 秒
+        ck (!jumpLooksLikeZone (n, 8 * 3600, 0), "G6 差 121 秒就不算「像」了");
+        ClockJump h;
+        h.delta = -19800;   // +5:30 换成 UTC，往回 5 小时 30 分
+        ck (jumpLooksLikeZone (h, 5 * 3600 + 1800, 0), "G7 +5:30 的时区差也认得（不是只有整小时）");
     }
 
     std::printf ("\n通过 %d 项，失败 %d 项\n", g_pass, g_fail);

@@ -55,6 +55,25 @@ struct ClockScan
     bool enough  = false;   // 至少两条带墙钟才判得了
 };
 
+// ★ M58：这一跳的量是不是正好等于「从 headOff 换成 nowOff」？
+//
+// 为什么这件值得单独判：改时区在数据里长得和校表一模一样 ——
+// 都是墙钟一下子挪了一大截。唯一能区分的地方是**量**：
+//   改时区 → 挪的正好是两地的差（+8 → 0 就是往回 8 小时）
+//   校表   → 挪多少都可能，不太可能正好等于 8 小时
+//
+// 所以这是「像」，不是「是」。校时恰好差了 8 小时也会命中 ——
+// 报告里写「像改时区」，不写「就是改时区」。
+//
+// 时区差为 0（两边同一个时区）时恒不命中：那时没有「时区差」可比。
+inline bool jumpLooksLikeZone (const ClockJump &j, int headOff, int nowOff)
+{
+    const std::int64_t d = static_cast<std::int64_t> (nowOff) - static_cast<std::int64_t> (headOff);
+    if (d == 0) return false;
+    const std::int64_t diff = j.delta > d ? j.delta - d : d - j.delta;
+    return diff <= kJumpSlack;
+}
+
 // 秒数说成人话（给「差了 5 小时」这种地方用）
 inline std::string spanText (std::int64_t s)
 {

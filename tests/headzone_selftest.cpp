@@ -133,8 +133,8 @@ int main ()
             "F1 两边的时区都点出来");
         ck (m.find ("仍按 UTC+8 解释") != std::string::npos,
             "F2 说清下面的时刻按哪个说（最容易被误会的一条）");
-        ck (m.find ("多半就是它") != std::string::npos,
-            "F3 把「时钟」段那一跳和改时区挂钩（不硬说就是它）");
+        ck (m.find ("时钟") == std::string::npos,
+            "F3 M58 起抬头不再替「时钟」段指认（那件事挪到那一跳自己的行上了）");
         ck (zone::zoneMismatchLine (8 * 3600, 8 * 3600).find ("仍按") != std::string::npos,
             "F4 两边一样时这行也能生成（调用方负责不调它）");
     }

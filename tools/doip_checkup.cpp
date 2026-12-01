@@ -821,6 +821,16 @@ int main (int argc, char **argv)
                                                      .c_str (),
                                                  audit::jumpWords (j).c_str ());
                                     if (j.acrossRestart) std::printf ("（这一跳跨在重启上）");
+                                    // M58：量正好等于时区差 → 在**这一跳自己的行上**说，
+                                    // 不让人回抬头去比对（那件事 M56 只说了原理）
+                                    if (zoneSrc != 2 && curOffKnown &&
+                                        audit::jumpLooksLikeZone (j, histZone, curOff))
+                                    {
+                                        const int zd =
+                                            histZone > curOff ? histZone - curOff : curOff - histZone;
+                                        std::printf ("（这一跳的量正好等于时区差 %s，像改时区）",
+                                                     audit::spanText (zd).c_str ());
+                                    }
                                     std::printf ("\n");
                                     ++shown;
                                 }
