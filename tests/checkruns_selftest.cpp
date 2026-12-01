@@ -1,7 +1,7 @@
 // ============================================================================
 // checkruns_selftest.cpp —— M45：巡检历史（这台是第一次坏，还是坏了三天）
 //
-// 分七组，共 65 项：
+// 分八组，共 75 项：
 //   A 行格式与往返（9）
 //   B 一行坏了只丢那一行（8）
 //   C 整份：头行、序号、缺号（9）
@@ -9,6 +9,7 @@
 //   E 连续次数（12）
 //   F 该不该说（9）
 //   G 与车队接口（5）
+//   H 上次变是什么时候（9，M50）
 // ============================================================================
 #include <cstdio>
 #include <string>
@@ -269,6 +270,40 @@ int main ()
         std::string       why;
         ck (runParseLine (line.substr (0, line.size () - 1), back, why),
             "G5 ★ 车名里带冒号也能读回来（按最后一个冒号切）");
+    }
+
+    // ---------------------------------------------------------------- H（M50）
+    std::printf ("== H 上次变是什么时候 ==\n");
+    {
+        RunLog log;
+        ck (!runLastMove (log, "车A").found, "H1 空历史：没有变化点");
+
+        log.entries.push_back (run (1, 100, {{"车A", "000"}}));
+        ck (!runLastMove (log, "车A").found, "H2 只有一条：没得比，没有变化点");
+
+        log.entries.push_back (run (2, 200, {{"车A", "200"}}));
+        const LastMove m1 = runLastMove (log, "车A");
+        ck (m1.found && m1.sec == 200, "H3 ★ 一条变坏 → 变化点就是那次");
+        ckEqI (0, m1.from, "H4 从「通过」变的");
+        ckEqI (2, m1.to, "H5 变成「不通过」");
+
+        log.entries.push_back (run (3, 300, {{"车A", "200"}}));
+        const LastMove m2 = runLastMove (log, "车A");
+        ck (m2.found && m2.sec == 200, "H6 ★ 又坏了一次但状态没变 → 变化点还是 200 那一趟");
+
+        log.entries.push_back (run (4, 400, {{"车A", "000"}}));
+        ckEqI (400, static_cast<long> (runLastMove (log, "车A").sec),
+               "H7 ★ 修好了 → 变化点后移到 400");
+
+        log.entries.push_back (run (5, 500, {{"车B", "000"}}));
+        const LastMove m3 = runLastMove (log, "车A");
+        ck (m3.found && m3.sec == 500 && m3.to == kRunAbsent,
+            "H8 ★ 这台从清单里消失也算变化（500 那趟）");
+
+        RunLog      full;
+        const RunEntry only = run (1, 77, {{"车A", "000"}});
+        full.entries.push_back (only);
+        ckEqI (77, static_cast<long> (only.sec), "H9 变化点带的是那一趟的原始秒（由 M50 换成话）");
     }
 
     std::printf ("\n通过 %d 项，失败 %d 项\n", g_pass, g_fail);

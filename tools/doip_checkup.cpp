@@ -42,6 +42,7 @@
 #include "TrendStrip.h"
 #include "RecordsAgree.h"
 #include "RunChange.h"
+#include "TimeWords.h"
 
 using namespace doip;
 
@@ -723,16 +724,21 @@ int main (int argc, char **argv)
                             const audit::Streak s = audit::runStreak (runsLog, n);
                             if (!audit::streakWorthTelling (s)) continue;
                             ++told;
+                            // M50：这句话缺一个时间 —— 「连续坏 4 次」是刚坏的，还是坏了三天？
+                            const audit::LastMove mv = audit::runLastMove (runsLog, n);
+                            const std::string when =
+                                mv.found ? " " + doip::timewords::movedAtWords (roundSec, mv.sec)
+                                         : std::string ();
                             if (s.count >= 2)
-                                std::printf ("  · %s：连续 %d 次%s\n", n.c_str (), s.count,
-                                             audit::runClassName (s.kind));
+                                std::printf ("  · %s：连续 %d 次%s%s\n", n.c_str (), s.count,
+                                             audit::runClassName (s.kind), when.c_str ());
                             else if (!s.hasPrev)
                                 std::printf ("  · %s：这次%s（历史里第一次记到这台）\n", n.c_str (),
                                              audit::runClassName (s.kind));
                             else
-                                std::printf ("  · %s：这次%s（上次%s）\n", n.c_str (),
+                                std::printf ("  · %s：这次%s（上次%s）%s\n", n.c_str (),
                                              audit::runClassName (s.kind),
-                                             audit::runClassName (s.prevKind));
+                                             audit::runClassName (s.prevKind), when.c_str ());
                         }
                         if (told == 0 && runsRecorded)
                             std::printf ("  （没有哪台车跟上次不一样，也没有连续 2 次以上的老问题）\n");

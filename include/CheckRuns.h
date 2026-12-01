@@ -365,5 +365,38 @@ inline bool streakWorthTelling (const Streak &s)
     return s.prevKind != s.kind;
 }
 
+// ---- 上次变是什么时候（M50）----
+// 「连着坏 4 次」这话本身缺一个时间：是刚坏的，还是坏了三天了？
+// 从历史末尾往前找「这台车跟上一趟不同」的那一趟，那一趟就是变化点。
+//   found = false           历史里这台车从没变过（或只有一条），没有变化点
+//   from / to               kRunAbsent 表示那一趟这台不在清单里（进出也算变化）
+struct LastMove
+{
+    bool          found = false;
+    std::uint32_t sec   = 0;
+    int           from  = kRunAbsent;
+    int           to    = kRunAbsent;
+};
+
+inline LastMove runLastMove (const RunLog &log, const std::string &name)
+{
+    LastMove m;
+    if (log.entries.size () < 2) return m;
+    for (std::size_t i = log.entries.size (); i-- > 1;)
+    {
+        const int nowK  = log.entries[i].classOf (name);
+        const int prevK = log.entries[i - 1].classOf (name);
+        if (nowK != prevK)
+        {
+            m.found = true;
+            m.sec   = log.entries[i].sec;
+            m.from  = prevK;
+            m.to    = nowK;
+            return m;
+        }
+    }
+    return m;
+}
+
 }   // namespace audit
 }   // namespace doip
