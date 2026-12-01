@@ -91,7 +91,12 @@ void usage (const char *me)
         "      --fleet + --runs 还会打印「稳不稳」（M46）：时好时坏的车单独列一段。\n"
         "                    ★ 判据是「坏成 ≥ 2 段」不是「切换次数」：净 脏 脏 净 是一段\n"
         "                      故障修好了，不算来回；脏 净 脏 才报。\n"
-        "                    ★ 「不在」的那些次跳过（不算干净也不算脏），窗口固定最近 10 次。\n",
+        "                    ★ 「不在」的那些次跳过（不算干净也不算脏），窗口固定最近 10 次。\n"
+        "      --fleet + --runs + --tz（M56/M57）：这份历史是哪个时区记的。\n"
+        "                    ★ 正常不用给：新文件头行自带 TZ=，老文件按本机这个时区解释。\n"
+        "                    ★ 只在「老文件、又在别的时区打开」时才需要人说话：\n"
+        "                      带符号是小时（+8 / -5 / +5:30），不带符号是秒（28800）。\n"
+        "                      给了就以你为准，并且明说它和历史头行一致不一致。\n",
         me);
 }
 
@@ -379,6 +384,8 @@ int main (int argc, char **argv)
     std::vector<std::string> envelopePaths;
     bool quiet     = false;
     long watchSec  = 0;
+    // M57：人手指定「这份历史是在哪个时区记的」。没给就是 kZoneUnset。
+    int  tzArgSec  = audit::kZoneUnset;
 
     for (int i = 1; i < argc; ++i)
     {
@@ -393,6 +400,16 @@ int main (int argc, char **argv)
         else if (std::strcmp (a, "--fleet") == 0 && i + 1 < argc) fleetPath = argv[++i];
         else if (std::strcmp (a, "--runs") == 0 && i + 1 < argc) runsPath = argv[++i];
         else if (std::strcmp (a, "--quiet") == 0) quiet = true;
+        else if (std::strcmp (a, "--tz") == 0 && i + 1 < argc)
+        {
+            // M57：--tz 只说「这份历史是哪个时区记的」，不改本机时区、不动系统设置
+            std::string why;
+            if (!zone::parseTzArg (argv[++i], tzArgSec, why))
+            {
+                std::fprintf (stderr, "%s\n", why.c_str ());
+                return 2;
+            }
+        }
         else if (std::strcmp (a, "--watch") == 0 && i + 1 < argc)
         {
             char         *end = nullptr;
@@ -438,6 +455,15 @@ int main (int argc, char **argv)
         std::fprintf (stderr,
                       "--runs 只跟 --fleet 一起用：历史记的是「一次车队巡检一条」，\n"
                       "  单台巡检的「连续几次」是另一件事，现在不掺在一起。\n");
+        return 2;
+    }
+
+    // --tz 说的是「这份历史是哪个时区记的」，没有历史就无处可用
+    if (tzArgSec != audit::kZoneUnset && runsPath.empty ())
+    {
+        std::fprintf (stderr,
+                      "--tz 只跟 --runs 一起用：它回答的是「这份历史是哪个时区记的」，\n"
+                      "  没有历史就没有时刻要解释。\n");
         return 2;
     }
 
@@ -542,9 +568,11 @@ int main (int argc, char **argv)
             audit::RunLog runsLog;
             audit::RecordAgree recCheck;   // M48：两份记录的自洽校验（没有第二份就保持空）
             // M56：这份历史的「几点」该按哪个时区说 —— 头行记了就按它，没记就按本机现在这个。
+            // M57：人给了 --tz 就按人给的（人知道这份文件是从哪儿拷来的）。
             int        curOff      = 0;
             const bool curOffKnown = zone::localOffset (curOff);
             int        histZone    = curOffKnown ? curOff : 0;
+            int        zoneSrc     = 2;   // 0=头行 1=--tz 2=本机现在
             if (!runsPath.empty ())
             {
                 if (!audit::runLoad (runsPath, runsLog, runsExist, runsWhy))
@@ -554,7 +582,14 @@ int main (int argc, char **argv)
                 else
                 {
                     // M56：头行记了时区就按它解释这份历史（人在别的时区打开也说得对）
+                    // M57：人给了 --tz 就以人为准 —— 但谁说的都记着，报告里说清
                     if (runsLog.zoneKnown) histZone = runsLog.zoneSec;
+                    zoneSrc = runsLog.zoneKnown ? 0 : 2;
+                    if (tzArgSec != audit::kZoneUnset)
+                    {
+                        histZone = tzArgSec;
+                        zoneSrc  = 1;
+                    }
 
                     // ---- 两份记录对得上吗（M48）：必须在 append 之前比 ----
                     // 此刻 runsLog 的最后一行还是「上一趟」，与便条指的是同一趟；
@@ -647,9 +682,11 @@ int main (int argc, char **argv)
                     if (!runsPath.empty () && runsLog.v2 && !runsLog.empty ())
                     {
                         std::printf ("  %s\n", zone::headLine (curOff, curOffKnown).c_str ());
-                        if (runsLog.zoneKnown && curOffKnown && runsLog.zoneSec != curOff)
-                            std::printf ("  %s\n",
-                                         zone::zoneMismatchLine (runsLog.zoneSec, curOff).c_str ());
+                        // M57：来源不同说法不同 —— 人给的必须让人看见「起作用了没有」
+                        const std::string zr = zone::zoneReadLine (
+                            histZone, zoneSrc, runsLog.zoneKnown, runsLog.zoneSec, curOffKnown,
+                            curOff);
+                        if (!zr.empty ()) std::printf ("  %s\n", zr.c_str ());
                     }
                     for (std::size_t i = 0; i < fs.entries.size (); ++i)
                     {
