@@ -46,6 +46,7 @@
 #include "RestartMark.h"
 #include "SegmentTime.h"
 #include "WallClock.h"
+#include "ClockJump.h"
 
 using namespace doip;
 
@@ -729,6 +730,41 @@ int main (int argc, char **argv)
                             }
                             std::printf ("  （开机秒归零了：断崖两边不能直接相减。"
                                          "下面说「重启前」都是那一次开机里的事）\n");
+                        }
+
+                        // M54：时钟跳过没有 —— 直接影响「3 天前变的」这类话的信誉。
+                        // 没有墙钟（v1 历史）就说判不了，不说「没问题」。
+                        if (!runsLog.v2)
+                        {
+                            if (runsLog.entries.size () >= 2)
+                                std::printf ("--- 时钟（这份历史是老格式，没记墙钟）---\n"
+                                             "  （判不了时钟跳没跳：老格式没有墙钟。"
+                                             "换个新文件开始记，下一份就有了）\n");
+                        }
+                        else
+                        {
+                            const audit::ClockScan cs = audit::scanClockJumps (runsLog);
+                            if (cs.enough && !cs.jumps.empty ())
+                            {
+                                std::printf ("--- 时钟（%d 条里 %d 条记了墙钟，跳过 %zu 次）---\n",
+                                             cs.total, cs.known, cs.jumps.size ());
+                                std::size_t shown = 0;
+                                for (const audit::ClockJump &j : cs.jumps)
+                                {
+                                    if (shown == 3) { std::printf ("  · …（后面还有 %zu 处）\n",
+                                                                   cs.jumps.size () - shown); break; }
+                                    std::printf ("  · 第 %zu 条之前：%s → %s，%s",
+                                                 j.at + 1,
+                                                 wallclock::clockText (j.before, j.after).c_str (),
+                                                 wallclock::clockText (j.after, j.after).c_str (),
+                                                 audit::jumpWords (j).c_str ());
+                                    if (j.acrossRestart) std::printf ("（这一跳跨在重启上）");
+                                    std::printf ("\n");
+                                    ++shown;
+                                }
+                                std::printf ("  （时钟跳过的地方，「几天前」那类话就差这么多。"
+                                             "开机秒不受影响，判重启照旧）\n");
+                            }
                         }
 
                         if (runsLog.truncated)
