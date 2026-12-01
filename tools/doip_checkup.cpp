@@ -47,6 +47,7 @@
 #include "SegmentTime.h"
 #include "WallClock.h"
 #include "ClockJump.h"
+#include "LocalZone.h"
 
 using namespace doip;
 
@@ -628,6 +629,16 @@ int main (int argc, char **argv)
                 if (say.speak == audit::Speak::Full)
                 {
                     std::printf ("=== 车队巡检：%zu 台车 ===\n", fs.entries.size ());
+
+                    // M55：这份报告里每个时刻都是本地时间 —— 标一次，标在开头管全篇。
+                    // 只在真有时刻可说时才标（没 --runs 或历史还没记过墙钟，标了也是噪音）。
+                    // 取不到偏移就明说没取到，不假装 UTC（差 25 小时的话比不标更坏）。
+                    if (!runsPath.empty () && runsLog.v2 && !runsLog.empty ())
+                    {
+                        int  off   = 0;
+                        const bool gotOff = zone::localOffset (off);
+                        std::printf ("  %s\n", zone::headLine (off, gotOff).c_str ());
+                    }
                     for (std::size_t i = 0; i < fs.entries.size (); ++i)
                     {
                         const audit::FleetEntry &e    = fs.entries[i];

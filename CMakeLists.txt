@@ -7,6 +7,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_compile_options(-Wall -Wextra -Wpedantic)
 
+# M55：要取本机时区偏移，就得用 glibc 的 tm_gmtoff —— 它挂在 __USE_MISC 下面，
+# 而 CXX_EXTENSIONS OFF（-std=c++17）会把 __USE_MISC 关掉。这个宏只决定「多暴露
+# 哪些 POSIX 声明」，不改语言方言，所以不违背「严格按 C++17 编译」的初衷。
+add_compile_definitions(_DEFAULT_SOURCE)
+
 # CI 里把警告升级成错误（项目二沿用的做法：让"零警告"变成机器检查的结论）
 option(DOIP_WERROR "把编译警告当错误（-Werror），CI 用" OFF)
 if(DOIP_WERROR)
@@ -224,7 +229,9 @@ add_executable(restartmark-selftest tests/restartmark_selftest.cpp)
 add_executable(segmenttime-selftest tests/segmenttime_selftest.cpp)
 add_executable(wallclock-selftest tests/wallclock_selftest.cpp)
 add_executable(clockjump-selftest tests/clockjump_selftest.cpp)
+add_executable(localzone-selftest tests/localzone_selftest.cpp)
 target_include_directories(clockjump-selftest PRIVATE include)
+target_include_directories(localzone-selftest PRIVATE include)
 target_include_directories(wallclock-selftest PRIVATE include)
 target_include_directories(segmenttime-selftest PRIVATE include)
 target_include_directories(restartmark-selftest PRIVATE include)
@@ -316,4 +323,5 @@ add_test(NAME doip-restart COMMAND restartmark-selftest)
 add_test(NAME doip-segtime COMMAND segmenttime-selftest)
 add_test(NAME doip-wall COMMAND wallclock-selftest)
 add_test(NAME doip-clockjump COMMAND clockjump-selftest)
-set_tests_properties(doip-codec doip-discovery doip-routing doip-diagnostic doip-isotp doip-route doip-pool doip-collector doip-stream doip-registry doip-entity doip-flash doip-session doip-reset doip-integrity doip-precheck doip-policy doip-keyring doip-keyringstore doip-keyringstamp doip-keyringlog doip-activationauth doip-sourceslot doip-slotledger doip-oppermission doip-didpolicy doip-denyledger doip-denymerge doip-denysig doip-denystream doip-denyenvelope doip-auditreport doip-checkpoint doip-watch doip-fleet doip-fleetbase doip-runs doip-flap doip-trend doip-records doip-change doip-time doip-restart doip-segtime doip-wall doip-clockjump PROPERTIES LABELS unit)
+add_test(NAME doip-localzone COMMAND localzone-selftest)
+set_tests_properties(doip-codec doip-discovery doip-routing doip-diagnostic doip-isotp doip-route doip-pool doip-collector doip-stream doip-registry doip-entity doip-flash doip-session doip-reset doip-integrity doip-precheck doip-policy doip-keyring doip-keyringstore doip-keyringstamp doip-keyringlog doip-activationauth doip-sourceslot doip-slotledger doip-oppermission doip-didpolicy doip-denyledger doip-denymerge doip-denysig doip-denystream doip-denyenvelope doip-auditreport doip-checkpoint doip-watch doip-fleet doip-fleetbase doip-runs doip-flap doip-trend doip-records doip-change doip-time doip-restart doip-segtime doip-wall doip-clockjump doip-localzone PROPERTIES LABELS unit)
