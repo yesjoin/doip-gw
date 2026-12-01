@@ -1,12 +1,13 @@
 // ============================================================================
 // trendstrip_selftest.cpp —— M47：趋势条
 //
-// 分五组，共 32 项：
+// 分六组，共 36 项：
 //   A 格子（8）
 //   B 计数（6）
 //   C 筛选与排序（5）
 //   D 时间轴诚实（5）
-//   E 与 M45 / M46 口径一致（4）
+//   E 与 M45 / M46 口径一致
+//   F 起止秒（4，M52）（4）
 // ============================================================================
 #include <cstdio>
 #include <string>
@@ -159,6 +160,23 @@ int main ()
         const RunLog log = seqOf ("车A", "000000000000000");   // 15 次全净
         ckEqI (14, static_cast<long> (trendOf (log, "车A").cells.size ()), "E3 15 次历史看最近 14 格");
         ckEqI (15, static_cast<long> (log.entries.size ()), "E4 读历史不改里面的条数（只截窗口）");
+    }
+
+    std::printf ("== F 起止秒（M52）==\n");
+    {
+        const RunLog log = seqOf ("车A", "0000");   // sec = 101..104
+        const Trend  t   = trendOf (log, "车A");
+        ckEqI (101, static_cast<long> (t.firstSec), "F1 ★ 最早那一格的秒");
+        ckEqI (104, static_cast<long> (t.lastSec), "F2 ★ 最新那一格的秒");
+
+        const RunLog big = seqOf ("车A", "00000000000000000000");
+        const Trend  tb  = trendOf (big, "车A");
+        ckEqI (101 + 6, static_cast<long> (tb.firstSec), "F3 ★ 窗口只留 14 格，起点跟着后移");
+    }
+    {
+        const RunLog none;
+        const Trend  t = trendOf (none, "车A");
+        ckEqI (0, static_cast<long> (t.firstSec), "F4 空历史：起止秒都是 0");
     }
 
     std::printf ("\n通过 %d 项，失败 %d 项\n", g_pass, g_fail);

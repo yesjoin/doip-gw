@@ -44,6 +44,7 @@
 #include "RunChange.h"
 #include "TimeWords.h"
 #include "RestartMark.h"
+#include "SegmentTime.h"
 
 using namespace doip;
 
@@ -780,6 +781,8 @@ int main (int argc, char **argv)
 
                         // ---- 稳不稳（M46）：时好时坏 ----
                         // 「连续坏」归上面那一段；这一段只认「来回」。
+                        // M52：补上这段时间的起止（「从什么时候开始抖」）
+                        const audit::Timeline tl2 = audit::scanRestarts (runsLog);
                         const std::vector<audit::Flap> flaps =
                             audit::flapCars (runsLog, names);
                         if (!flaps.empty ())
@@ -787,15 +790,25 @@ int main (int argc, char **argv)
                             std::printf ("--- 稳不稳（只看最近 %zu 次）---\n",
                                          audit::kFlapWindow);
                             for (const audit::Flap &f : flaps)
+                            {
                                 std::printf ("  · %s：时好时坏 —— 最近 %d 次里坏了 %d 次，"
-                                             "分成 %d 段\n",
+                                             "分成 %d 段",
                                              f.name.c_str (), f.seen, f.dirty, f.bouts);
+                                if (f.firstDirtySec != 0)
+                                    std::printf ("（第一次在 %s，最近一次在 %s）",
+                                                 audit::momentWords (tl2, runsLog, roundSec,
+                                                                     f.firstDirtySec).c_str (),
+                                                 audit::momentWords (tl2, runsLog, roundSec,
+                                                                     f.lastDirtySec).c_str ());
+                                std::printf ("\n");
+                            }
                             std::printf ("  （一段 = 一次连续的不干净；分成多段 = 中间好过。"
                                          "连着坏一段归上面「连着看」）\n");
                         }
 
                         // ---- 这几天（M47）：换个画法，看走势 ----
                         // 前两段是词，这一段是图。只画不评，刻度写在自己那行里。
+                        // M52：图是等格的，时间间隔并不等 —— 所以只报整段的起止。
                         const std::vector<audit::Trend> strips =
                             audit::trendCars (runsLog, names);
                         if (!strips.empty ())
@@ -810,8 +823,16 @@ int main (int argc, char **argv)
                                     std::printf ("%s", audit::trendGlyph (c));
                                 std::printf ("\n");
                             }
+                            const std::size_t nw =
+                                std::min (audit::kTrendWindow, runsLog.entries.size ());
+                            const audit::SpanWords sw =
+                                audit::spanWords (tl2, runsLog, roundSec,
+                                                  audit::Span{true,
+                                                              runsLog.entries[runsLog.entries.size () - nw].sec,
+                                                              runsLog.entries.back ().sec});
                             std::printf ("  （▁ 通过　▃ 未提供　▅ 资料不全　█ 不通过"
-                                         "　· 那次没查它）\n");
+                                         "　· 那次没查它%s）\n",
+                                         sw.known ? ("；" + sw.text).c_str () : "");
                         }
                     }
                 }

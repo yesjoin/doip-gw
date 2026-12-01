@@ -56,6 +56,8 @@ struct Trend
     int                              seen    = 0;   // 窗口里查到过几次
     int                              dirty   = 0;   // 其中不干净几次
     bool                             worth   = false;   // 窗口里坏过 → 值得画
+    std::uint32_t                    firstSec = 0;   // M52：最早那一格的秒
+    std::uint32_t                    lastSec  = 0;   // M52：最新那一格的秒
 };
 
 // 类别 → 一格。返回 UTF-8 串（块字符是三字节，不能塞进 char）。
@@ -79,10 +81,20 @@ inline Trend trendOf (const RunLog &log, const std::string &name,
 
     // 从最近往前取够 window 格，再翻回时间顺序
     std::vector<int> newToOld;
+    std::vector<std::uint32_t> secNewToOld;
     for (std::size_t i = log.entries.size (); i-- > 0 && newToOld.size () < window;)
+    {
         newToOld.push_back (log.entries[i].classOf (name));
+        secNewToOld.push_back (log.entries[i].sec);
+    }
     std::reverse (newToOld.begin (), newToOld.end ());
+    std::reverse (secNewToOld.begin (), secNewToOld.end ());
     t.cells = newToOld;
+    if (!secNewToOld.empty ())
+    {
+        t.firstSec = secNewToOld.front ();
+        t.lastSec  = secNewToOld.back ();
+    }
 
     for (int c : t.cells)
     {

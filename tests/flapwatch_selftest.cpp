@@ -1,13 +1,14 @@
 // ============================================================================
 // flapwatch_selftest.cpp —— M46：时好时坏（抖动）
 //
-// 分六组，共 36 项：
+// 分七组，共 43 项：
 //   A 判据（10）
 //   B 窗口（6）
 //   C 「不在」不是干净也不是脏（6）
 //   D 计数（6）
 //   E 排序与筛选（4）
 //   F 与 M45 的分工（4）
+//   G 起止秒（4，M52）
 // ============================================================================
 #include <cstdio>
 #include <string>
@@ -185,6 +186,20 @@ int main ()
         const Streak s   = runStreak (log, "车A");
         ck (f.flapping, "F3 抖动：M46 说「时好时坏」");
         ckEqI (1, s.count, "F4 ★ 抖动时 M45 只能报「连续 1 次」—— 这就是它的盲区");
+    }
+
+    std::printf ("== G 起止秒（M52）==\n");
+    {
+        const RunLog log = seqOf ("车A", "0202");   // sec = 101,102,103,104
+        const Flap   f   = runFlap (log, "车A");
+        ckEqI (102, static_cast<long> (f.firstDirtySec), "G1 ★ 第一次不干净是第 2 次（sec 102）");
+        ckEqI (104, static_cast<long> (f.lastDirtySec), "G2 ★ 最近一次不干净是第 4 次（sec 104）");
+    }
+    {
+        const RunLog log = seqOf ("车A", "000");
+        const Flap   f   = runFlap (log, "车A");
+        ckEqI (0, static_cast<long> (f.firstDirtySec), "G3 全干净：没有起止秒");
+        ckEqI (0, static_cast<long> (f.lastDirtySec), "G4 全干净：最近一次也是 0");
     }
 
     std::printf ("\n通过 %d 项，失败 %d 项\n", g_pass, g_fail);

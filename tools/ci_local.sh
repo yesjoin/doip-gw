@@ -679,7 +679,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-checkup / python3，跳车队基线验收"
 fi
 
-step "50/56 巡检历史（追加式流水不覆盖 / 每行自带校验、坏行只丢那一行 / 序号缺号报「删过行」/ 连续 N 次不通过 / 恢复与断档 / 连续通过不占行 / 写不进去强制全说）"
+step "49/56 巡检历史（追加式流水不覆盖 / 每行自带校验、坏行只丢那一行 / 序号缺号报「删过行」/ 连续 N 次不通过 / 恢复与断档 / 连续通过不占行 / 写不进去强制全说）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-checkup" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m45_e2e.sh" 13548 > "$LOG/m45.log" 2>&1; then
         ok "巡检历史：第一次跑只有这一次 / 一样的第二趟不说 / 预置两次不通过 + 这次真的不通过 → 连续 3 次不通过 / 上次不通过这次通过 → 说得出来 / 序号缺号报删过行 / 坏行只丢那一行 / --runs 不给 --fleet 或配 --watch 退 2 / 历史写不进去强制全说但退出码不改"
@@ -692,7 +692,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-checkup / python3，跳巡检历史验收"
 fi
 
-step "51/56 稳不稳（抖动：坏成两段且有来回才算 / 一段故障修好了不算 / 只坏一次不算 / 连续坏归「连着看」/ 「不在」跳过不误判 / 窗口外的旧账不追 / 坏得多的排前面）"
+step "50/56 稳不稳（抖动：坏成两段且有来回才算 / 一段故障修好了不算 / 只坏一次不算 / 连续坏归「连着看」/ 「不在」跳过不误判 / 窗口外的旧账不追 / 坏得多的排前面）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-checkup" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m46_e2e.sh" 13558 > "$LOG/m46.log" 2>&1; then
         ok "稳不稳：脏净脏净认得出「时好时坏」并说清坏几次、分几段 / 连续坏三段不打这一段（归「连着看」）/ 净脏脏净是一段故障修好了不报 / 只坏一次不报 / 「不在」跳过不把连续坏误报成抖动 / 最早两次脏出了窗口就不追 / 两台都抖时坏得多的先出来"
@@ -705,7 +705,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-checkup / python3，跳抖动验收"
 fi
 
-step "52/56 这几天（趋势条：一格一次由旧到新 / 柱高按严重度 通过▁ 未提供▃ 资料不全▅ 不通过█ / 「不在」画成 · 但照样占一格 / 只画有问题的车、整队全绿整段不打 / 窗口固定 14 格不补空 / 排「稳不稳」之后）"
+step "51/56 这几天（趋势条：一格一次由旧到新 / 柱高按严重度 通过▁ 未提供▃ 资料不全▅ 不通过█ / 「不在」画成 · 但照样占一格 / 只画有问题的车、整队全绿整段不打 / 窗口固定 14 格不补空 / 排「稳不稳」之后）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-checkup" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m47_e2e.sh" 13560 > "$LOG/m47.log" 2>&1; then
         ok "趋势条：段标题写明方向 / 历史 4 次 + 这次 = 5 格且不通过画在最高一档 / 干净的车不画、整队全绿整段不打 / 「不在」占一格但画成 · / 坏得多的排前面 / 15 次历史也只画 14 格 / 排在「稳不稳」之后"
@@ -718,7 +718,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-checkup / python3，跳趋势条验收"
 fi
 
-step "53/56 两份记录（便条 vs 历史最后一行：一致不出声 / 状态冲突说「同一趟的两个样子」/ 便条有历史没、历史有便条没 各自措辞 / 矛盾排前面 / 只有一份就说不了「对得上」整段不打 / 排在「连着看」之前 / 不改退出码）"
+step "52/56 两份记录（便条 vs 历史最后一行：一致不出声 / 状态冲突说「同一趟的两个样子」/ 便条有历史没、历史有便条没 各自措辞 / 矛盾排前面 / 只有一份就说不了「对得上」整段不打 / 排在「连着看」之前 / 不改退出码）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-checkup" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m48_e2e.sh" 13562 > "$LOG/m48.log" 2>&1; then
         ok "两份记录：一致时不打这一段 / 便条被改过 → 报「同一趟的两个样子」并摆出两份各写什么、对得上的车不点名 / 便条有历史没、历史有便条没分开说且矛盾排前面 / 只有便条或只有历史都不打（不是「对得上」）/ 排在「连着看」之前 / 有矛盾也退 0"
@@ -731,7 +731,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-checkup / python3，跳两份记录验收"
 fi
 
-step "54/56 变了才记（单趟跑几次留几条 / 循环模式第一趟记、状态没变的趟不记 / 运行日志里说清「历史没记」/ 状态翻面就记 / 不误报「两份记录不一致」/ 便条照滚当心跳）"
+step "53/56 变了才记（单趟跑几次留几条 / 循环模式第一趟记、状态没变的趟不记 / 运行日志里说清「历史没记」/ 状态翻面就记 / 不误报「两份记录不一致」/ 便条照滚当心跳）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-checkup" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m49_e2e.sh" 13564 > "$LOG/m49.log" 2>&1; then
         ok "变了才记：单趟模式状态一模一样也照记两条 / 循环第一趟记一条、之后不变的趟不记 / 沉默档在运行日志里说清「历史没记：跟最后一条一样」/ 账层翻面就多记一条 / 不误报「两份记录不一致」/ 便条照滚（心跳还在）/ SIGTERM 退 0"
@@ -744,7 +744,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-checkup / python3，跳变了才记验收"
 fi
 
-step "55/56 多久以前（秒换成人的时间感：刚刚 / 不到一分钟 / N 分钟前 / N 小时前 / N 天前 / 时间对不上就说对不上）"
+step "54/56 多久以前（秒换成人的时间感：刚刚 / 不到一分钟 / N 分钟前 / N 小时前 / N 天前 / 时间对不上就说对不上）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-checkup" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m50_e2e.sh" 13566 > "$LOG/m50.log" 2>&1; then
         ok "多久以前：这台刚变就是「刚刚」/ 连续块说清起点（11 分钟前 / 不到一分钟）/ 同一份报告里时间各说各的 / 历史秒比现在还大就说「对不上」、不硬算负数分钟 / 没变化点的那台不挂时间"
@@ -757,7 +757,7 @@ else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-checkup / python3，跳多久以前验收"
 fi
 
-step "56/56 重启点（秒断崖 = 换了一条时间轴：跨 1 次 / 跨 2 次重启都数得出来 / 跨段的时间只算段内的 / 断崖两边原样摆出来 / 没有断崖就不打这一段）"
+step "55/56 重启点（秒断崖 = 换了一条时间轴：跨 1 次 / 跨 2 次重启都数得出来 / 跨段的时间只算段内的 / 断崖两边原样摆出来 / 没有断崖就不打这一段）"
 if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-checkup" ] && command -v python3 >/dev/null 2>&1; then
     if bash "$(dirname "$0")/m51_e2e.sh" 13568 > "$LOG/m51.log" 2>&1; then
         ok "重启点：历史跨几次开机数得出来 / 跨段只说「重启前 N 分钟变的（那之后重启过 N 次）」/ 不把断崖两边直接相减 / 两处断崖逐个列出来 / 一段到底的历史不打这一段"
@@ -768,6 +768,18 @@ if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-
     grep -E "^通过 " "$LOG/m51.log" | sed 's/^/      /' || true
 else
     echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-checkup / python3，跳重启点验收"
+fi
+step "56/56 一段有多长（窗口起止挂时间：稳不稳说第一次/最近一次在多久以前 / 这几天说这段从什么时候到现在 / 跨重启只说「上一次开机里」不编分钟数 / 一格不发散)"
+if [ -d /sys/class/net/vcan0 ] && [ -x "$BUILD/stub-ecu" ] && [ -x "$BUILD/doip-gateway" ] && [ -x "$BUILD/doip-checkup" ] && command -v python3 >/dev/null 2>&1; then
+    if bash "$(dirname "$0")/m52_e2e.sh" 13570 > "$LOG/m52.log" 2>&1; then
+        ok "一段有多长：稳不稳说清第一次和最近一次在多久以前 / 趋势条补一句这段从什么时候到现在 / 跨重启只说上一次开机里 / 一格不发散"
+    else
+        bad "一段有多长端到端失败"
+        tail -n 40 "$LOG/m52.log" | sed 's/^/      /'
+    fi
+    grep -E "^通过 " "$LOG/m52.log" | sed 's/^/      /' || true
+else
+    echo "[SKIP] 缺 vcan0 / stub-ecu / doip-gateway / doip-checkup / python3，跳一段有多长验收"
 fi
 
 echo ""

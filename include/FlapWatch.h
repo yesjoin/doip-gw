@@ -49,6 +49,8 @@ struct Flap
     int         dirty    = 0;   // 其中不干净几次（任何一层不通过 / 资料不全 / 未提供）
     int         bouts    = 0;   // 不干净分成了几段（连续的不干净只算一段）
     int         flips    = 0;   // 干净 ↔ 不干净 切换几次（只作展示，不作判据）
+    std::uint32_t firstDirtySec = 0;   // M52：窗口里第一次不干净的秒
+    std::uint32_t lastDirtySec  = 0;   // M52：窗口里最近一次不干净的秒
     bool        flapping = false;
 };
 
@@ -60,14 +62,17 @@ inline Flap runFlap (const RunLog &log, const std::string &name,
 
     // 从最近一次往前取，遇到「不在」就跳过（它既不是干净也不是脏）
     std::vector<int> seenNewToOld;   // 1 = 不干净, 0 = 干净
+    std::vector<std::uint32_t> secNewToOld;
     for (std::size_t i = log.entries.size (); i-- > 0 && seenNewToOld.size () < window;)
     {
         const int c = log.entries[i].classOf (name);
         if (c == kRunAbsent) continue;
         seenNewToOld.push_back (c != 0 ? 1 : 0);
+        secNewToOld.push_back (log.entries[i].sec);
     }
 
     std::reverse (seenNewToOld.begin (), seenNewToOld.end ());   // 变成时间顺序
+    std::reverse (secNewToOld.begin (), secNewToOld.end ());
     f.seen = static_cast<int> (seenNewToOld.size ());
     for (int v : seenNewToOld)
         if (v != 0) ++f.dirty;
@@ -75,6 +80,11 @@ inline Flap runFlap (const RunLog &log, const std::string &name,
     {
         if (seenNewToOld[i] != 0 && (i == 0 || seenNewToOld[i - 1] == 0)) ++f.bouts;
         if (i > 0 && seenNewToOld[i] != seenNewToOld[i - 1]) ++f.flips;
+        if (seenNewToOld[i] != 0)
+        {
+            if (f.firstDirtySec == 0) f.firstDirtySec = secNewToOld[i];
+            f.lastDirtySec = secNewToOld[i];
+        }
     }
 
     // 「来回」至少要有两段（脏 净 脏），所以 bouts >= 2
