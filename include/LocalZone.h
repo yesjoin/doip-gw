@@ -84,11 +84,14 @@ inline std::string headLine (int offSec, bool known)
 // 只写时区名（UTC+8 / UTC+0），不带「快多少」—— 那一句抬头行里已经说过了。
 //
 // M58 起这里不再替「时钟」段指认哪一跳是它 —— 那件事挪到那一跳自己的行上了
-// （jumpLooksLikeZone）。抬头只交代「改过时区」，不让人自己回去比对。
+// （jumpLooksLikeZone）。抬头只交代「两边不一样」，不让人自己回去比对。
+//
+// M59 更正：不说「中间改过时区」了。历史里的墙钟是 epoch 秒，改时区**不动它**；
+// 所以「中间改过」是推断，不是历史里有的事。抬头只说事实：两边不一样。
 inline std::string zoneMismatchLine (int histOff, int nowOff)
 {
     return "（这份历史是 " + zoneText (histOff) + " 记的，这台机器现在是 " + zoneText (nowOff) +
-           "：中间改过时区。下面的时刻仍按 " + zoneText (histOff) + " 解释）";
+           "：两边时区不同，下面的时刻仍按 " + zoneText (histOff) + " 解释）";
 }
 
 // ---- M57：人手指定「这份历史是在哪个时区记的」----

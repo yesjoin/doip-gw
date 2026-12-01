@@ -55,23 +55,44 @@ struct ClockScan
     bool enough  = false;   // 至少两条带墙钟才判得了
 };
 
-// ★ M58：这一跳的量是不是正好等于「从 headOff 换成 nowOff」？
+// ★ M58/M59：这一跳的量是不是正好等于「一个整时区」？
 //
-// 为什么这件值得单独判：改时区在数据里长得和校表一模一样 ——
-// 都是墙钟一下子挪了一大截。唯一能区分的地方是**量**：
-//   改时区 → 挪的正好是两地的差（+8 → 0 就是往回 8 小时）
-//   校表   → 挪多少都可能，不太可能正好等于 8 小时
+// 为什么这件值得单独判：一跳在历史里就是墙钟一下子挪了一大截，
+// 挪 5 分钟是校表，挪 8 小时就不是校表的常态了 —— 一定是别的事。
+// 唯一能入手的地方是**量**：正好等于两地的差。
 //
-// 所以这是「像」，不是「是」。校时恰好差了 8 小时也会命中 ——
-// 报告里写「像改时区」，不写「就是改时区」。
+// ★ M59 更正：改时区**不会**让墙钟动
+//   历史里的墙钟是 epoch 秒（`std::time(nullptr)`），它跟时区无关：
+//   同一秒在 UTC / UTC+8 / UTC-5 下 `date +%s` 完全一样，
+//   变的只是拆出来给人看的表盘。所以「中间改过时区」这句话
+//   不能用来解释任何一跳 —— 数据里没有它的痕迹。
 //
-// 时区差为 0（两边同一个时区）时恒不命中：那时没有「时区差」可比。
+//   真能让墙钟正好挪一个整时区的，是一端把「本地表盘」和「UTC」搞混：
+//     把本地表盘当 UTC 记 → 墙钟比真时间**晚**一个时区差 → delta = +|d|
+//     把 UTC 当本地表盘记 → 墙钟比真时间**早**一个时区差 → delta = -|d|
+//   两头都会发生，所以判据只看「量」，不看符号（M58 只认同号那一半，
+//   恰好漏掉真正的原因那一半）。
+//
+// 所以这仍然是「像」，不是「是」：校时恰好差了 8 小时也会命中。
+//
+// 时区差为 0（两边同一个时区）时恒不命中：那时没有「整时区」可比。
 inline bool jumpLooksLikeZone (const ClockJump &j, int headOff, int nowOff)
 {
-    const std::int64_t d = static_cast<std::int64_t> (nowOff) - static_cast<std::int64_t> (headOff);
-    if (d == 0) return false;
-    const std::int64_t diff = j.delta > d ? j.delta - d : d - j.delta;
+    const std::int64_t d  = static_cast<std::int64_t> (nowOff) - static_cast<std::int64_t> (headOff);
+    const std::int64_t ad = d < 0 ? -d : d;
+    if (ad == 0) return false;
+
+    const std::int64_t aj   = j.delta < 0 ? -j.delta : j.delta;
+    const std::int64_t diff = aj > ad ? aj - ad : ad - aj;
     return diff <= kJumpSlack;
+}
+
+// 这一跳的方向，翻译成「哪一头被搞混了」（M59）。
+// 只判方向，判据在 jumpLooksLikeZone 里 —— 调用前应先问过它。
+inline std::string zoneMixWords (const ClockJump &j)
+{
+    if (j.delta > 0) return "更像有一端把本地表盘当成 UTC 记了";
+    return "更像有一端把 UTC 当成表盘记了";
 }
 
 // 秒数说成人话（给「差了 5 小时」这种地方用）

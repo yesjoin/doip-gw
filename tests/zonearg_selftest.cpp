@@ -86,9 +86,9 @@ int main ()
 
         // 头行说的，跟本机不同 → M56 那句
         const std::string b = zone::zoneReadLine (8 * 3600, 0, true, 8 * 3600, true, 0);
-        ck (b.find ("改过时区") != std::string::npos && b.find ("仍按 UTC+8 解释") !=
+        ck (b.find ("两边时区不同") != std::string::npos && b.find ("仍按 UTC+8 解释") !=
                 std::string::npos,
-            "D2 头行说的与本机不同 → 说清改过时区、按哪个解释");
+            "D2 头行说的与本机不同 → 说清两边不一样、按哪个解释（M59 起不说「改过时区」）");
 
         // 人给的，老文件没记 → 一定要出声
         const std::string c = zone::zoneReadLine (-5 * 3600, 1, false, 0, true, 8 * 3600);

@@ -821,15 +821,19 @@ int main (int argc, char **argv)
                                                      .c_str (),
                                                  audit::jumpWords (j).c_str ());
                                     if (j.acrossRestart) std::printf ("（这一跳跨在重启上）");
-                                    // M58：量正好等于时区差 → 在**这一跳自己的行上**说，
-                                    // 不让人回抬头去比对（那件事 M56 只说了原理）
+                                    // M58：量正好等于一个整时区 → 在**这一跳自己的行上**说，
+                                    // 不让人回抬头去比对。
+                                    // M59：改口径 —— 改时区不动 epoch，所以这一跳不是「改时区」
+                                    // 的痕迹，而是「表盘 / UTC 被搞混」的痕迹；方向能说是哪一头。
                                     if (zoneSrc != 2 && curOffKnown &&
                                         audit::jumpLooksLikeZone (j, histZone, curOff))
                                     {
                                         const int zd =
                                             histZone > curOff ? histZone - curOff : curOff - histZone;
-                                        std::printf ("（这一跳的量正好等于时区差 %s，像改时区）",
-                                                     audit::spanText (zd).c_str ());
+                                        std::printf ("（这一跳%s正好 %s，等于一个整时区：%s）",
+                                                     j.delta > 0 ? "往前" : "往回",
+                                                     audit::spanText (zd).c_str (),
+                                                     audit::zoneMixWords (j).c_str ());
                                     }
                                     std::printf ("\n");
                                     ++shown;
