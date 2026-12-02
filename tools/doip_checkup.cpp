@@ -48,6 +48,7 @@
 #include "WallClock.h"
 #include "ClockJump.h"
 #include "LocalZone.h"
+#include "ZoneDrift.h"
 
 using namespace doip;
 
@@ -790,6 +791,28 @@ int main (int argc, char **argv)
                             }
                             std::printf ("  （开机秒归零了：断崖两边不能直接相减。"
                                          "下面说「重启前」都是那一次开机里的事）\n");
+                        }
+
+                        // M60：整份历史都偏一个时区的情况 —— 没有跳变，M54 看不见。
+                        // 判据是硬的：同一次开机里 wall - sec 恒定（= 那次开机的 epoch 基准）；
+                        // 历史最后一次开机的基准若比这一次的还晚，时间就不可能这样。
+                        // 反过来（历史偏早）和「关机很久」分不开，不猜、不吭声。
+                        {
+                            const audit::Drift dr = audit::scanZoneDrift (
+                                runsLog,
+                                runsLog.hasWall () ? static_cast<std::uint64_t> (std::time (nullptr))
+                                                   : wallclock::kWallUnknown,
+                                roundSec);
+                            if (dr.known && dr.impossible)                            {
+                                std::printf ("--- 时间对不对得上（这份历史 vs 这台机器）---\n");
+                                std::printf ("  · 历史最后一次开机比这台机器这一次开机还晚 %s —— 不可能\n",
+                                             audit::driftText (dr.skew).c_str ());
+                                if (dr.looksLikeZone)
+                                    std::printf ("    （正好一个整时区：更像记录时把本地表盘当成了 UTC。"
+                                                 "下面「几天前」那类话都偏这么多）\n");
+                                else
+                                    std::printf ("    （不是整时区，先查这份历史是不是这台机器记的）\n");
+                            }
                         }
 
                         // M54：时钟跳过没有 —— 直接影响「3 天前变的」这类话的信誉。

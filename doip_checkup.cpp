@@ -1,0 +1,1102 @@
+// ============================================================================
+// doip-checkup.cpp —— M40：一次巡检，一个结论
+//
+// 前面每个里程碑都会判"这一份材料坏不坏"：越权账（M33/M35）、流式账（M36/M37）、
+// 信封与多处锚（M38/M39）。但它们各说各的，没人回答现场真正要问的那句话：
+//
+//   **这一趟下来，这台车有没有可疑？手里这些材料能不能拿来下结论？**
+//
+// 这个工具不新增任何判据 —— 它只是把已有的判据按"层"摆好，跑完一遍再汇总。
+// 加新机制是里程碑的事，把机制用好是这一层的事。
+//
+// （名字不叫 audit：M29 的 doip-audit 已经在做"位子账 + ECU 流水对账"，
+//   那是"还原是谁"，这里是"判断这批材料可不可信"，两件事。）
+//
+// 用法：
+//   doip-checkup [--deny-ledger 路径] [--stream 路径] [--envelope 路径]... [--key 64hex]
+//
+// 退出码：
+//   0 至少查了一层，且全部通过（"未提供"不算坏）
+//   1 有"不通过"或"资料不全"
+//   2 一层都没给
+// ============================================================================
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <algorithm>
+#include <string>
+#include <vector>
+#include "ActivationAuth.h"
+#include "AuditReport.h"
+#include "CheckpointBaseline.h"
+#include "WatchDecision.h"
+#include "DenyEnvelope.h"
+#include "DenyLedger.h"
+#include "DenyStream.h"
+#include "FleetReport.h"
+#include "FleetBaseline.h"
+#include "CheckRuns.h"
+#include "FlapWatch.h"
+#include "TrendStrip.h"
+#include "RecordsAgree.h"
+#include "RunChange.h"
+#include "TimeWords.h"
+#include "RestartMark.h"
+#include "SegmentTime.h"
+#include "WallClock.h"
+#include "ClockJump.h"
+#include "LocalZone.h"
+#include "ZoneDrift.h"
+
+using namespace doip;
+
+namespace
+{
+
+void usage (const char *me)
+{
+    std::fprintf (
+        stderr,
+        "用法：%s [--deny-ledger 路径] [--stream 路径] [--envelope 路径]... [--key 64位十六进制]\n"
+        "      一层都不给 → 退 2（没东西可巡，不等于查过没问题）\n"
+        "      --deny-ledger：越权账（聚合，M33/M35）——查格式、SUM、SIG\n"
+        "      --stream    ：流式账（M36/M37）——查每行 MAC、序号、收尾 Z\n"
+        "      --envelope  ：信封（M38/M39，可重复给）——查账是不是被截过、几处锚是否一致\n"
+        "      --key       ：验签密钥；不给就只报「未验证」，不判坏\n"
+        "      --baseline  ：上次的快照（M41）。给了就对比「变了什么」——\n"
+        "                    只报变化，不报变好变坏；基线坏了也不影响退出码（它是便条，不是证据）\n"
+        "      --save      ：把这次的结果写成快照，下次用 --baseline 读\n"
+        "      --quiet     ：按判据决定说多少（M42）。没变化就一行不打；只有数字变了\n"
+        "                    只说「哪多了哪少了」；结论变了 / 第一次跑 / 便条坏了才全说。\n"
+        "                    退出码不受影响（沉默也是 0）。给 cron 用：\n"
+        "                      doip-checkup ... --baseline f --save f --quiet 2>>/var/log/checkup.log\n"
+        "      --watch N   ：自己每 N 秒跑一遍（隐含 --quiet，M42），Ctrl-C / SIGTERM 干净退出。\n"
+        "                    给了 --baseline 没给 --save 时，自动回写同一个文件（不滚动就永远跟最早的自己比）。\n"
+        "                    沉默不代表没跑：基线的秒一直在往前滚，那就是心跳。\n"
+        "      --fleet     ：车队清单（M43）——一行一台车，跑完按「脏度」倒序排。\n"
+        "                    格式：FLEET 1 / T 名字|账|流|信封 / SUM 16hex；某层不给写 -\n"
+        "      --fleet + --baseline / --save（M44）：车队便条，回答「哪台车比上次脏了」。\n"
+        "                    一台车一行：FLEETCHECK 1 / C 名字 秒8 状态3 账条4 账次8 流行6 流挡6 心跳6 锚2 / SUM 16hex\n"
+        "                    ★ 逐台比，只报变了的车；新车出现、车从清单里消失单独报。\n"
+        "                    ★ 不给 --baseline 就是第一次跑（全说）；便条坏了照样全说（它是便条，不是证据）。\n"
+        "                    ★ 与 --quiet / --watch 可以一起用：整队都没变 → 整体沉默；\n"
+        "                      只有数字变 → 只报哪台哪项多了少了；结论变 / 有车进出 → 全说。\n"
+        "      --fleet + --runs（M45）：巡检历史，回答「这台是第一次坏，还是已经坏了三天」。\n"
+        "                    一次巡检追加一行：R 序号4 秒10 名字:状态3 ... 8hex（每行自带校验）\n"
+        "                    ★ 只追加、不覆盖：整份 SUM 每写一次都要重写全文，那不叫历史。\n"
+        "                    ★ 行坏了只丢那一行；序号缺号会报出来（删过行）。用 --runs 才记。\n"
+        "                    ★ 循环模式（--watch）下改成「变了才记」：三层状态与历史\n"
+        "                      最后一条一样就不写（便条照滚，那是心跳）。单趟照旧每次一条。\n"
+        "      --fleet + --runs 还会打印「稳不稳」（M46）：时好时坏的车单独列一段。\n"
+        "                    ★ 判据是「坏成 ≥ 2 段」不是「切换次数」：净 脏 脏 净 是一段\n"
+        "                      故障修好了，不算来回；脏 净 脏 才报。\n"
+        "                    ★ 「不在」的那些次跳过（不算干净也不算脏），窗口固定最近 10 次。\n"
+        "      --fleet + --runs + --tz（M56/M57）：这份历史是哪个时区记的。\n"
+        "                    ★ 正常不用给：新文件头行自带 TZ=，老文件按本机这个时区解释。\n"
+        "                    ★ 只在「老文件、又在别的时区打开」时才需要人说话：\n"
+        "                      带符号是小时（+8 / -5 / +5:30），不带符号是秒（28800）。\n"
+        "                      给了就以你为准，并且明说它和历史头行一致不一致。\n",
+        me);
+}
+
+// 越权账这一层：能读 → 通过（有签名没验 → 资料不全）；读不出来 → 不通过。
+void auditLedger (const std::string &path, const auth::Secret *key, audit::Report &rep,
+                  audit::Snapshot &snap)
+{
+    deny::DenyLedger L;
+    std::string      why;
+    snap.ledgerState = 2;
+    if (!deny::DenyLedger::load (path, L, why, key))
+    {
+        rep.add ("越权账", audit::LayerState::Bad, why);
+        return;
+    }
+    snap.ledgerRecords = static_cast<std::uint32_t> (L.size ());
+    snap.ledgerHits    = static_cast<std::uint32_t> (L.totalHits ());
+    std::string d = std::to_string (L.size ()) + " 条记录，合计 " +
+                    std::to_string (L.totalHits ()) + " 次挡回";
+    if (L.hasSig () && !L.sigVerified ())
+    {
+        // 能读、能算，但"可信"这一条悬着 —— 结论只能说不知道，不能说没问题。
+        d += "；有签名但没给 --key，签名未验证";
+        snap.ledgerState = 1;
+        rep.add ("越权账", audit::LayerState::Warn, d);
+        return;
+    }
+    d += L.hasSig () ? "；签名已验证" : "；无签名（v1 账，只能证明没坏，证明不了没改）";
+    snap.ledgerState = 0;
+    rep.add ("越权账", audit::LayerState::Ok, d);
+}
+
+// 流式账这一层：能读且正常收尾 → 通过；能读但没收尾 → 资料不全；读不出来 → 不通过。
+void auditStream (const std::string &path, const auth::Secret *key, audit::Report &rep,
+                  audit::Snapshot &snap)
+{
+    deny::StreamLedger S;
+    std::string        why;
+    snap.streamState = 2;
+    if (!deny::StreamLedger::load (path, S, why, key))
+    {
+        rep.add ("流式账", audit::LayerState::Bad, why);
+        return;
+    }
+    snap.streamLines = static_cast<std::uint32_t> (S.totalLines ());
+    snap.streamHits  = static_cast<std::uint32_t> (S.size ());
+    snap.beats       = static_cast<std::uint32_t> (S.heartbeats ());
+    std::string d = "共 " + std::to_string (S.totalLines ()) + " 行（挡回 " +
+                    std::to_string (S.size ()) + " + 心跳 " + std::to_string (S.heartbeats ()) +
+                    (S.closed () ? " + 收尾 1" : "") + "）";
+    if (!S.closed ())
+    {
+        d += "；没有收尾行 Z，只是一段片段（kill -9 / 掉电都长这样）";
+        snap.streamState = 1;
+        rep.add ("流式账", audit::LayerState::Warn, d);
+        return;
+    }
+    if (!S.verified ())
+    {
+        d += "；没给 --key，每行 MAC 未验证";
+        snap.streamState = 1;
+        rep.add ("流式账", audit::LayerState::Warn, d);
+        return;
+    }
+    d += "；每行 MAC 全部对得上";
+    snap.streamState = 0;
+    rep.add ("流式账", audit::LayerState::Ok, d);
+}
+
+// 信封这一层：几处锚都说一致 → 通过；不一致 / 读不出来 → 不通过。
+void auditEnvelopes (const std::vector<std::string> &paths, const auth::Secret *key,
+                     const std::string &streamPath, audit::Report &rep, audit::Snapshot &snap)
+{
+    const std::string name = "信封（" + std::to_string (paths.size ()) + " 处）";
+    snap.envState = 2;
+    snap.anchors  = static_cast<std::uint32_t> (paths.size ());
+
+    // 信封是"账的旁证"，没有账就无从核起 —— 这本身是参数用法错误，不是账坏。
+    if (streamPath.empty ())
+    {
+        rep.add (name, audit::LayerState::Bad,
+                 "给了信封却没给 --stream：信封描述的是「那份账应该长什么样」，没有账无法核对");
+        return;
+    }
+
+    std::vector<deny::Envelope> envs;
+    for (const std::string &p : paths)
+    {
+        deny::Envelope e;
+        std::string    why;
+        if (!deny::envelopeLoad (p, e, why, key))
+        {
+            rep.add (name, audit::LayerState::Bad, "读不出来（" + p + "）：" + why);
+            return;
+        }
+        envs.push_back (e);
+    }
+
+    std::string text, why;
+    if (!deny::readWholeFile (streamPath, text, why))
+    {
+        rep.add (name, audit::LayerState::Bad, "账读不回来：" + why);
+        return;
+    }
+
+    if (envs.size () == 1)
+    {
+        const deny::EnvelopeVerdict v = deny::envelopeCheck (envs[0], text);
+        if (v.status == deny::EnvelopeVerdict::Match)
+        {
+            snap.envState = 0;
+            rep.add (name, audit::LayerState::Ok,
+                     "对上了（记 " + std::to_string (envs[0].total) + " 行含头行）");
+        }
+        else
+            rep.add (name, audit::LayerState::Bad, v.why);
+        return;
+    }
+
+    const deny::ManyVerdict mv = deny::envelopeCheckMany (envs, text);
+    switch (mv.status)
+    {
+    case deny::ManyVerdict::Agree:
+        snap.envState = 0;
+        rep.add (name, audit::LayerState::Ok, mv.why);
+        break;
+    case deny::ManyVerdict::Partial:
+        // 最值得查的一种：见证者自己打架了。
+        rep.add (name, audit::LayerState::Bad, "锚之间不一致 —— " + mv.why);
+        break;
+    default:
+        rep.add (name, audit::LayerState::Bad, mv.why);
+        break;
+    }
+}
+
+struct Ctx
+{
+    std::string              ledgerPath;
+    std::string              streamPath;
+    std::vector<std::string> envelopePaths;
+    const auth::Secret      *key = nullptr;
+};
+
+struct Outcome
+{
+    audit::Report   rep;
+    audit::Snapshot snap;   // M41：这一趟的可比较数字
+};
+
+// 跑一趟：三层核完、组好快照。**只算不打** ——
+// 因为 M42 要先知道"便条写出去没有"才能决定说多少，打印必须挪到后面。
+Outcome runOnce (const Ctx &c)
+{
+    Outcome o;
+    // ★ 逐层不早退：第一层坏了，也要把后面两层核完 ——
+    //   巡检要一次看清全貌，不然下一次重跑还是只看到第一层。
+    if (!c.ledgerPath.empty ()) auditLedger (c.ledgerPath, c.key, o.rep, o.snap);
+    else o.rep.add ("越权账", audit::LayerState::Skipped, "这次没给 --deny-ledger");
+    if (!c.streamPath.empty ()) auditStream (c.streamPath, c.key, o.rep, o.snap);
+    else o.rep.add ("流式账", audit::LayerState::Skipped, "这次没给 --stream");
+    if (!c.envelopePaths.empty ())
+        auditEnvelopes (c.envelopePaths, c.key, c.streamPath, o.rep, o.snap);
+    else o.rep.add ("信封", audit::LayerState::Skipped, "这次没给 --envelope");
+    o.snap.sec = deny::nowSec ();
+
+    // 层状态写进快照：与 report 用的是同一份判定（不另算一遍，免得两处打架）。
+    for (const audit::Layer &l : o.rep.layers)
+    {
+        if (l.name == "越权账") o.snap.ledgerState = static_cast<int> (l.state);
+        else if (l.name == "流式账") o.snap.streamState = static_cast<int> (l.state);
+        else if (l.name.compare (0, 6, "信封") == 0) o.snap.envState = static_cast<int> (l.state);
+    }
+    return o;
+}
+
+// 对比那一段（M41 的格式，一个字不改）
+void printCompare (const std::string &baselinePath, const audit::Snapshot &before,
+                   const audit::Snapshot &now)
+{
+    std::printf ("--- 对比上次（%s，第 %u 秒那次）---\n", baselinePath.c_str (),
+                 static_cast<unsigned> (before.sec));
+    const std::vector<std::string> ch = audit::describeChanges (before, now);
+    if (ch.empty ())
+        std::printf ("和上次比没有变化（数字一模一样——真没变，还是只换了账没换场景？）\n");
+    else
+        for (const std::string &line : ch)
+            std::printf ("  · %s\n", line.c_str ());
+    std::printf ("  （只报变化，不替人判断「这是变好还是变坏」）\n");
+}
+
+struct PrintOpts
+{
+    std::string baselinePath;   // 空 = 不比对
+    std::string savePath;       // 空 = 不写
+    bool        savedOk  = true;
+    std::string saveWhy;
+    bool        hasBefore = false;
+    audit::Snapshot before;
+    bool        beforeOk = true;
+    std::string beforeWhy;
+};
+
+// 按 speak 决定打多少。Full 分支必须与 M41 的输出**逐字相同** —— 老脚本与老断言都靠它。
+void printOutcome (const Outcome &o, const PrintOpts &p, audit::Speak speak)
+{
+    const int rc = o.rep.exitCode ();
+
+    if (speak == audit::Speak::Silence) return;
+
+    if (speak == audit::Speak::Summary)
+    {
+        // 只有数字变了：不重播三层清单，只给人"哪多了哪少了"+ 一句结论没变。
+        std::printf ("=== doip-checkup：只有数字变了 ===\n");
+        if (p.hasBefore && p.beforeOk)
+            printCompare (p.baselinePath, p.before, o.snap);
+        std::printf ("--- 结论（未变）---\n%s\n", o.rep.headline ().c_str ());
+        return;
+    }
+
+    std::printf ("=== doip-checkup：%zu 层巡检 ===\n", o.rep.layers.size ());
+    for (std::size_t i = 0; i < o.rep.layers.size (); ++i)
+    {
+        const audit::Layer &l = o.rep.layers[i];
+        std::printf ("[%zu/%zu] %-14s %-8s %s\n", i + 1, o.rep.layers.size (), l.name.c_str (),
+                     audit::stateName (l.state), l.detail.c_str ());
+    }
+
+    // ★ M41：基线对比。基线是**便条**不是证据 ——
+    //   读不出来（文件不在 / 被改坏）只报一句，**不影响退出码**：
+    //   退出码回答的是"这批材料能不能下结论"，跟"上次记了什么"是两个问题。
+    if (!p.baselinePath.empty ())
+    {
+        if (!p.hasBefore || !p.beforeOk)
+            std::printf ("--- 对比上次 ---\n基线读不出来（%s）：%s\n"
+                         "  （基线只是便条，坏了不影响这次巡检的结论）\n",
+                         p.baselinePath.c_str (),
+                         p.hasBefore ? p.beforeWhy.c_str () : "没有上次的基线");
+        else
+            printCompare (p.baselinePath, p.before, o.snap);
+    }
+
+    std::printf ("--- 结论 ---\n%s\n", o.rep.headline ().c_str ());
+
+    if (rc == 1 && o.rep.warnCount () > 0 && o.rep.badCount () == 0)
+        std::printf ("（退 1 的原因只是「资料不全」：再去拿一份完整的材料，别当成发现篡改）\n");
+
+    if (!p.savePath.empty ())
+    {
+        if (p.savedOk)
+            std::printf ("快照：已写 %s（下次用 --baseline %s 对比）\n", p.savePath.c_str (),
+                         p.savePath.c_str ());
+        else
+            std::printf ("快照：写失败 —— %s（不影响本次结论）\n", p.saveWhy.c_str ());
+    }
+}
+
+// ---- M42：可被信号打断的等待 ----
+volatile std::sig_atomic_t g_stop = 0;
+
+extern "C" void onStop (int)
+{
+    g_stop = 1;
+}
+
+void sleepShort (long ms)
+{
+    struct timespec ts;
+    ts.tv_sec  = ms / 1000;
+    ts.tv_nsec = (ms % 1000) * 1000000L;
+    nanosleep (&ts, nullptr);
+}
+
+// 分片睡：每 100ms 看一眼 flag，这样 Ctrl-C / systemctl stop 最多 0.1 秒就停
+void sleepInterruptible (long ms)
+{
+    for (long left = ms; left > 0 && !g_stop; left -= 100) sleepShort (left < 100 ? left : 100);
+}
+
+}   // namespace
+
+int main (int argc, char **argv)
+{
+    std::string ledgerPath, streamPath, keyHex, baselinePath, savePath, fleetPath, runsPath;
+    std::vector<std::string> envelopePaths;
+    bool quiet     = false;
+    long watchSec  = 0;
+    // M57：人手指定「这份历史是在哪个时区记的」。没给就是 kZoneUnset。
+    int  tzArgSec  = audit::kZoneUnset;
+
+    for (int i = 1; i < argc; ++i)
+    {
+        const char *a = argv[i];
+        if (std::strcmp (a, "--deny-ledger") == 0 && i + 1 < argc) ledgerPath = argv[++i];
+        else if (std::strcmp (a, "--stream") == 0 && i + 1 < argc) streamPath = argv[++i];
+        else if (std::strcmp (a, "--envelope") == 0 && i + 1 < argc)
+            envelopePaths.push_back (argv[++i]);
+        else if (std::strcmp (a, "--key") == 0 && i + 1 < argc) keyHex = argv[++i];
+        else if (std::strcmp (a, "--baseline") == 0 && i + 1 < argc) baselinePath = argv[++i];
+        else if (std::strcmp (a, "--save") == 0 && i + 1 < argc) savePath = argv[++i];
+        else if (std::strcmp (a, "--fleet") == 0 && i + 1 < argc) fleetPath = argv[++i];
+        else if (std::strcmp (a, "--runs") == 0 && i + 1 < argc) runsPath = argv[++i];
+        else if (std::strcmp (a, "--quiet") == 0) quiet = true;
+        else if (std::strcmp (a, "--tz") == 0 && i + 1 < argc)
+        {
+            // M57：--tz 只说「这份历史是哪个时区记的」，不改本机时区、不动系统设置
+            std::string why;
+            if (!zone::parseTzArg (argv[++i], tzArgSec, why))
+            {
+                std::fprintf (stderr, "%s\n", why.c_str ());
+                return 2;
+            }
+        }
+        else if (std::strcmp (a, "--watch") == 0 && i + 1 < argc)
+        {
+            char         *end = nullptr;
+            const long    v   = std::strtol (argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0' || v <= 0 || v > 604800)
+            {
+                std::fprintf (stderr, "--watch 要一个 1..604800 的秒数（最多一周）\n");
+                return 2;
+            }
+            watchSec = v;
+            quiet    = true;   // --watch 就是"自己循环的 --quiet"
+        }
+        else if (std::strcmp (a, "-h") == 0 || std::strcmp (a, "--help") == 0)
+        {
+            usage (argv[0]);
+            return 0;
+        }
+        else
+        {
+            std::fprintf (stderr, "不认识的参数：%s\n", a);
+            usage (argv[0]);
+            return 2;
+        }
+    }
+
+    // 密钥：给了就必须是 64 位十六进制。错的密钥比没有密钥更糟 ——
+    // 它会让"验不过"变成一句空话（什么都能验不过，等于什么都没验）。
+    auth::Secret        secret{};
+    const auth::Secret *key = nullptr;
+    if (!keyHex.empty ())
+    {
+        if (!auth::parseSecret (keyHex, secret))
+        {
+            std::fprintf (stderr, "--key 要是 64 位十六进制（32 字节 HMAC 密钥）\n");
+            return 2;
+        }
+        key = &secret;
+    }
+
+    // --runs 只跟车队一起用：历史记的是「一次车队巡检一条」
+    if (!runsPath.empty () && fleetPath.empty ())
+    {
+        std::fprintf (stderr,
+                      "--runs 只跟 --fleet 一起用：历史记的是「一次车队巡检一条」，\n"
+                      "  单台巡检的「连续几次」是另一件事，现在不掺在一起。\n");
+        return 2;
+    }
+
+    // --tz 说的是「这份历史是哪个时区记的」，没有历史就无处可用
+    if (tzArgSec != audit::kZoneUnset && runsPath.empty ())
+    {
+        std::fprintf (stderr,
+                      "--tz 只跟 --runs 一起用：它回答的是「这份历史是哪个时区记的」，\n"
+                      "  没有历史就没有时刻要解释。\n");
+        return 2;
+    }
+
+    // ---- 车队模式（M43 汇总 / M44 车队基线 / M45 历史）----
+    if (!fleetPath.empty ())
+    {
+        // 单台参数与车队模式混用是无意义的：清单里每台车的路径都在清单里。
+        // 与其猜"你给的这个 --deny-ledger 是想给哪台车"，不如直接说清。
+        if (!ledgerPath.empty () || !streamPath.empty () || !envelopePaths.empty ())
+        {
+            std::fprintf (stderr,
+                          "--fleet 用的是清单里的路径，不能再给 --deny-ledger / --stream / --envelope\n"
+                          "  （想只巡一台车，就别用 --fleet）\n");
+            return 2;
+        }
+
+        std::string text, why;
+        if (!deny::readWholeFile (fleetPath, text, why))
+        {
+            std::fprintf (stderr, "读不到车队清单 %s：%s\n", fleetPath.c_str (), why.c_str ());
+            return 2;
+        }
+        std::vector<audit::FleetRow> rows;
+        if (!audit::fleetParse (text, rows, why))
+        {
+            std::fprintf (stderr, "车队清单有问题（%s）：%s\n", fleetPath.c_str (), why.c_str ());
+            return 2;
+        }
+
+        // --watch 时若给了 --baseline 没给 --save，就回写同一个文件（与单台模式同一规矩）
+        if (watchSec > 0 && savePath.empty () && !baselinePath.empty ()) savePath = baselinePath;
+        if (watchSec > 0 && savePath.empty ())
+        {
+            std::fprintf (stderr,
+                          "--fleet --watch 要给 --baseline（它同时当滚动文件）：\n"
+                          "  不给基准的循环只能跟自己的上一趟比，进程一重启就全忘，\n"
+                          "  而且没有「基线在滚 = 我还活着」这条心跳。\n");
+            return 2;
+        }
+
+        // 上次的车队便条只读一次
+        audit::FleetCheckpoint before;
+        bool                    hasBefore = false, beforeOk = false;
+        std::string             beforeWhy;
+        if (!baselinePath.empty ())
+        {
+            hasBefore = audit::fleetCheckLoad (baselinePath, before, beforeWhy);
+            beforeOk  = hasBefore;
+        }
+
+        std::signal (SIGINT, onStop);
+        std::signal (SIGTERM, onStop);
+        if (watchSec > 0)
+            std::fprintf (stderr,
+                          "[watch] 每 %ld 秒跑一次车队，有变化才说话；车队便条 %s\n"
+                          "        沉默不代表没跑：便条里的秒会一直往前滚，那是它的心跳。\n",
+                          watchSec, savePath.c_str ());
+
+        for (long round = 1; !g_stop; ++round)
+        {
+            // 逐台跑：一台读不出来不拖累其他台（跟"逐层不早退"是同一个道理）
+            std::vector<audit::FleetEntry> entries;
+            audit::FleetCheckpoint        now;
+            // ★ 这一趟统一一个秒（M49）：便条与历史行必须记同一个「第几秒」，
+            //   否则 M48 拿秒判断「两份是不是指同一趟」时会因为跨秒边界而偶发失灵。
+            const std::uint32_t roundSec = static_cast<std::uint32_t> (deny::nowSec ());
+            for (const audit::FleetRow &r : rows)
+            {
+                Ctx fc;
+                fc.ledgerPath = r.ledger;
+                fc.streamPath = r.stream;
+                if (!r.envelope.empty ()) fc.envelopePaths.push_back (r.envelope);
+                fc.key = key;
+
+                Outcome           o = runOnce (fc);
+                o.snap.sec = roundSec;
+                audit::FleetEntry fe;
+                fe.name = r.name;
+                fe.rep  = o.rep;
+                fe.snap = o.snap;
+                entries.push_back (fe);
+
+                audit::FleetLine fl;
+                fl.name = r.name;
+                fl.snap = o.snap;
+                now.cars.push_back (fl);
+            }
+
+            const audit::FleetSummary fs = audit::fleetSummarize (entries);
+
+            // ★ 先写便条，再决定说多少（"便条没写出去"本身就是必须出声的理由）
+            bool        savedOk = true;
+            std::string saveWhy;
+            if (!savePath.empty ()) savedOk = audit::fleetCheckSave (savePath, now, saveWhy);
+
+            // ---- 历史（M45）：一次巡检追加一行 ----
+            // 历史写不进去也强制全说，理由跟便条一样：这次没记上，趋势从此算不准。
+            bool          runsOk    = true;
+            bool          runsExist = false;
+            bool          runsRecorded = true;   // M49：这次有没有真记一条
+            std::string   runsWhy;
+            audit::RunLog runsLog;
+            audit::RecordAgree recCheck;   // M48：两份记录的自洽校验（没有第二份就保持空）
+            // M56：这份历史的「几点」该按哪个时区说 —— 头行记了就按它，没记就按本机现在这个。
+            // M57：人给了 --tz 就按人给的（人知道这份文件是从哪儿拷来的）。
+            int        curOff      = 0;
+            const bool curOffKnown = zone::localOffset (curOff);
+            int        histZone    = curOffKnown ? curOff : 0;
+            int        zoneSrc     = 2;   // 0=头行 1=--tz 2=本机现在
+            if (!runsPath.empty ())
+            {
+                if (!audit::runLoad (runsPath, runsLog, runsExist, runsWhy))
+                {
+                    runsOk = false;   // 读不出来就不追加：往坏文件后面接，只会让它更烂
+                }
+                else
+                {
+                    // M56：头行记了时区就按它解释这份历史（人在别的时区打开也说得对）
+                    // M57：人给了 --tz 就以人为准 —— 但谁说的都记着，报告里说清
+                    if (runsLog.zoneKnown) histZone = runsLog.zoneSec;
+                    zoneSrc = runsLog.zoneKnown ? 0 : 2;
+                    if (tzArgSec != audit::kZoneUnset)
+                    {
+                        histZone = tzArgSec;
+                        zoneSrc  = 1;
+                    }
+
+                    // ---- 两份记录对得上吗（M48）：必须在 append 之前比 ----
+                    // 此刻 runsLog 的最后一行还是「上一趟」，与便条指的是同一趟；
+                    // append 之后再比就成了「这次 vs 上次」，永远不等。
+                    if (hasBefore && beforeOk)
+                        recCheck = audit::checkRecords (before, runsLog);
+
+                    audit::RunEntry re;
+                    audit::runNextSeq (runsLog, re.seq);
+                    re.sec = roundSec;   // 与便条同一个秒（M49）：两份记录才指得准同一趟
+                    // M53：新文件写 v2（带墙钟）；老文件沿用它的版本，不偷偷升级格式
+                    const bool writeV2 = !runsExist || runsLog.v2;
+                    if (writeV2) re.wall = static_cast<std::uint64_t> (std::time (nullptr));
+                    for (const audit::FleetLine &l : now.cars)
+                    {
+                        audit::RunCell cell;
+                        cell.name = l.name;
+                        // ★ 三个 char 直接相加是「整数加法」，不是拼字符串
+                        //   （'0'+'0'+'0' = 144，赋给 string 会得到一个非法字节）。
+                        //   所以一个一个 append。
+                        cell.state.assign (1, audit::stateDigit (l.snap.ledgerState));
+                        cell.state += audit::stateDigit (l.snap.streamState);
+                        cell.state += audit::stateDigit (l.snap.envState);
+                        re.cells.push_back (cell);
+                    }
+
+                    // ★ 变了才记（M49）：只在循环模式下启用。
+                    //   单趟跑一次就该留一条 —— 人想看的正是「我今天跑了几趟」；
+                    //   循环是一直在跑的，每 N 秒一条只会把窗口灌满同一个状态。
+                    //   判据是「与历史最后一行不同」，不是「与上一趟不同」：
+                    //   变过又变回去，不该记两条（那不是新事件）。
+                    const bool      inLoop  = watchSec > 0;
+                    const bool      changed = audit::worthRecording (runsLog, re);
+                    if (!inLoop || changed)
+                    {
+                        // M56：新建文件时把头行的时区写上（老文件不改头 —— 追加式，不重写）
+                        const int headZone = curOffKnown ? curOff : audit::kZoneUnset;
+                        if (audit::runAppend (runsPath, re, runsExist, runsWhy, writeV2,
+                                              headZone))
+                            runsLog.entries.push_back (re);   // 内存里补上，好算连续
+                        else
+                            runsOk = false;
+                    }
+                    else
+                    {
+                        runsRecorded = false;
+                    }
+                }
+            }
+
+            const audit::FleetDelta delta = hasBefore && beforeOk
+                                                ? audit::fleetDiff (before, now)
+                                                : audit::FleetDelta ();
+            audit::FleetSay say;
+            say.speak = audit::Speak::Full;
+            if (quiet)
+                say = audit::fleetDecideSpeak (hasBefore, beforeOk, delta, savedOk);
+            if (!runsOk)
+            {
+                say.speak = audit::Speak::Full;
+                say.why   = "历史没写进去 —— 这次没记上，趋势从此算不准";
+            }
+
+            if (watchSec > 0 || quiet)
+            {
+                // M49：记没记要写在运行日志里 —— 沉默档不打报告，
+                // 「历史为什么没长」只有这一行说得出来。
+                const char *rec = runsPath.empty ()     ? ""
+                                  : runsRecorded        ? ""
+                                                        : "（历史没记：跟最后一条一样）";
+                if (watchSec > 0)
+                    std::fprintf (stderr, "[watch] 第 %ld 趟：%s —— %s%s\n", round,
+                                  audit::speakName (say.speak), say.why.c_str (), rec);
+                else
+                    std::fprintf (stderr, "[quiet] %s：%s%s\n", audit::speakName (say.speak),
+                                  say.why.c_str (), rec);
+            }
+
+            if (say.speak != audit::Speak::Silence)
+            {
+                // Summary 不重播逐台清单（人只想知道哪台哪项变了）
+                if (say.speak == audit::Speak::Full)
+                {
+                    std::printf ("=== 车队巡检：%zu 台车 ===\n", fs.entries.size ());
+
+                    // M55：这份报告里每个时刻都是本地时间 —— 标一次，标在开头管全篇。
+                    // 只在真有时刻可说时才标（没 --runs 或历史还没记过墙钟，标了也是噪音）。
+                    // 取不到偏移就明说没取到，不假装 UTC（差 25 小时的话比不标更坏）。
+                    // M56：历史头行记的时区跟本机现在不一样 → 明说，并说清按哪个解释。
+                    if (!runsPath.empty () && runsLog.v2 && !runsLog.empty ())
+                    {
+                        std::printf ("  %s\n", zone::headLine (curOff, curOffKnown).c_str ());
+                        // M57：来源不同说法不同 —— 人给的必须让人看见「起作用了没有」
+                        const std::string zr = zone::zoneReadLine (
+                            histZone, zoneSrc, runsLog.zoneKnown, runsLog.zoneSec, curOffKnown,
+                            curOff);
+                        if (!zr.empty ()) std::printf ("  %s\n", zr.c_str ());
+                    }
+                    for (std::size_t i = 0; i < fs.entries.size (); ++i)
+                    {
+                        const audit::FleetEntry &e    = fs.entries[i];
+                        const char              *mark = e.rep.badCount () > 0   ? "不通过"
+                                                        : e.rep.okCount () == 0  ? "没查成"
+                                                        : e.rep.warnCount () > 0 ? "资料不全"
+                                                                                : "通过";
+                        std::printf ("[%zu/%zu] %-12s %-8s %s\n", i + 1, fs.entries.size (),
+                                     e.name.c_str (), mark, audit::fleetLanes (e).c_str ());
+                    }
+                }
+                else
+                {
+                    std::printf ("=== 车队巡检：只有数字变了 ===\n");
+                }
+
+                if (!baselinePath.empty ())
+                {
+                    if (!hasBefore || !beforeOk)
+                        std::printf ("--- 对比上次 ---\n车队便条读不出来（%s）：%s\n"
+                                     "  （便条只是便条，坏了不影响这次巡检的结论）\n",
+                                     baselinePath.c_str (),
+                                     hasBefore ? beforeWhy.c_str () : "没有上次的车队便条");
+                    else if (delta.empty ())
+                        std::printf ("--- 对比上次（%s）---\n每台车都没变\n"
+                                     "  （只报变化，不替人判断「这是变好还是变坏」）\n",
+                                     baselinePath.c_str ());
+                    else
+                    {
+                        std::printf ("--- 对比上次（%s：%zu 台 → %zu 台）---\n",
+                                     baselinePath.c_str (), before.cars.size (), now.cars.size ());
+                        for (const audit::CarChange &c : delta.cars)
+                        {
+                            std::printf ("  · %s：%s\n", c.name.c_str (), c.lines[0].c_str ());
+                            for (std::size_t k = 1; k < c.lines.size (); ++k)
+                                std::printf ("      · %s\n", c.lines[k].c_str ());
+                        }
+                        std::printf ("  （只报变化，不替人判断「这是变好还是变坏」）\n");
+                    }
+                }
+
+                // ---- 两份记录（M48）：便条 vs 历史最后一行 ----
+                // 放在所有解读之前：底子对不上，后面「连续几次」「分几段」都不可信。
+                // 只有矛盾时出声 —— 一致是默认，说它只是噪音（M42 起的口径）。
+                if (say.speak == audit::Speak::Full && !recCheck.ok ())
+                {
+                    std::printf ("--- 两份记录（便条 vs 历史最后一行）---\n");
+                    for (const audit::RecordGap &g : recCheck.items)
+                    {
+                        if (g.kind == 0)
+                            std::printf ("  · %s：便条写 %s，历史写 %s —— 同一趟的两个样子\n",
+                                         g.name.c_str (), g.inCheck.c_str (), g.inRuns.c_str ());
+                        else if (g.kind == 1)
+                            std::printf ("  · %s：便条里有（%s），历史最后一次没记这台\n",
+                                         g.name.c_str (), g.inCheck.c_str ());
+                        else
+                            std::printf ("  · %s：历史最后一次有（%s），便条里没有这台\n",
+                                         g.name.c_str (), g.inRuns.c_str ());
+                    }
+                    std::printf ("  （便条和历史本该记同一趟；对不上说明有一次没写进去，或被手改过。"
+                                 "这次照常出结论）\n");
+                }
+
+                // ---- 连着看（M45）：只在全说时打 ----
+                // Summary 的定义是「结论照旧」；这时每台车的层状态都没变，
+                // 连续次数也就没变，摆出来只是把老消息再说一遍。
+                if (!runsPath.empty () && say.speak == audit::Speak::Full)
+                {
+                    if (!runsOk)
+                    {
+                        std::printf ("--- 连着看 ---\n历史没写进去：%s\n"
+                                     "  （这次照样出结论；但趋势少了一次，下次算出来会偏）\n",
+                                     runsWhy.c_str ());
+                    }
+                    else if (runsLog.entries.size () <= 1)
+                    {
+                        std::printf ("--- 连着看 ---\n历史里只有这一次巡检（%s）\n"
+                                     "  （这次记上了；下次跑才知道「是不是跟上次一样」）\n",
+                                     runsPath.c_str ());
+                        if (!runsRecorded)
+                            std::printf ("  （这次没记：三层状态跟历史最后一条一样。"
+                                         "便条照滚过，那是心跳）\n");
+                    }
+                    else
+                    {
+                        // M51：先说清楚这份历史跨了几次开机 —— 时间是分段的
+                        const audit::Timeline tl = audit::scanRestarts (runsLog);
+                        if (!tl.restarts.empty ())
+                        {
+                            std::printf ("--- 这份历史（%zu 次巡检，跨 %zu 次重启）---\n",
+                                         runsLog.entries.size (), tl.restarts.size ());
+                            std::size_t shown = 0;
+                            for (const audit::Restart &r : tl.restarts)
+                            {
+                                if (shown == 3) { std::printf ("  · …（后面还有 %zu 处）\n",
+                                                               tl.restarts.size () - shown); break; }
+                                std::printf ("  · 第 %zu 条之前断过（%08u → %08u）\n",
+                                             r.at + 1, r.before, r.after);
+                                ++shown;
+                            }
+                            std::printf ("  （开机秒归零了：断崖两边不能直接相减。"
+                                         "下面说「重启前」都是那一次开机里的事）\n");
+                        }
+
+                        // M60：整份历史都偏一个时区的情况 —— 没有跳变，M54 看不见。
+                        // 判据是硬的：同一次开机里 wall - sec 恒定（= 那次开机的 epoch 基准）；
+                        // 历史最后一次开机的基准若比这一次的还晚，时间就不可能这样。
+                        // 反过来（历史偏早）和「关机很久」分不开，不猜、不吭声。
+                        {
+                            const audit::Drift dr = audit::scanZoneDrift (
+                                runsLog,
+                                runsLog.hasWall () ? static_cast<std::uint64_t> (std::time (nullptr))
+                                                   : wallclock::kWallUnknown,
+                                roundSec);
+                            if (dr.known && dr.impossible)
+                            {
+                                std::printf ("--- 时间对不对得上（这份历史 vs 这台机器）---\n");
+                                std::printf ("  · 历史最后一次开机比这台机器这一次开机还晚 %s —— 不可能\n",
+                                             audit::driftText (dr.skew).c_str ());
+                                if (dr.looksLikeZone)
+                                    std::printf ("    （正好一个整时区：更像记录时把本地表盘当成了 UTC。"
+                                                 "下面「几天前」那类话都偏这么多）\n");
+                                else
+                                    std::printf ("    （不是整时区，先查这份历史是不是这台机器记的）\n");
+                            }
+                        }
+
+                        // M54：时钟跳过没有 —— 直接影响「3 天前变的」这类话的信誉。
+                        // 没有墙钟（v1 历史）就说判不了，不说「没问题」。
+                        if (!runsLog.v2)
+                        {
+                            if (runsLog.entries.size () >= 2)
+                                std::printf ("--- 时钟（这份历史是老格式，没记墙钟）---\n"
+                                             "  （判不了时钟跳没跳：老格式没有墙钟。"
+                                             "换个新文件开始记，下一份就有了）\n");
+                        }
+                        else
+                        {
+                            const audit::ClockScan cs = audit::scanClockJumps (runsLog);
+                            if (cs.enough && !cs.jumps.empty ())
+                            {
+                                std::printf ("--- 时钟（%d 条里 %d 条记了墙钟，跳过 %zu 次）---\n",
+                                             cs.total, cs.known, cs.jumps.size ());
+                                std::size_t shown = 0;
+                                for (const audit::ClockJump &j : cs.jumps)
+                                {
+                                    if (shown == 3) { std::printf ("  · …（后面还有 %zu 处）\n",
+                                                                   cs.jumps.size () - shown); break; }
+                                    std::printf ("  · 第 %zu 条之前：%s → %s，%s",
+                                                 j.at + 1,
+                                                 wallclock::clockTextIn (j.before, j.after, histZone)
+                                                     .c_str (),
+                                                 wallclock::clockTextIn (j.after, j.after, histZone)
+                                                     .c_str (),
+                                                 audit::jumpWords (j).c_str ());
+                                    if (j.acrossRestart) std::printf ("（这一跳跨在重启上）");
+                                    // M58：量正好等于一个整时区 → 在**这一跳自己的行上**说，
+                                    // 不让人回抬头去比对。
+                                    // M59：改口径 —— 改时区不动 epoch，所以这一跳不是「改时区」
+                                    // 的痕迹，而是「表盘 / UTC 被搞混」的痕迹；方向能说是哪一头。
+                                    if (zoneSrc != 2 && curOffKnown &&
+                                        audit::jumpLooksLikeZone (j, histZone, curOff))
+                                    {
+                                        const int zd =
+                                            histZone > curOff ? histZone - curOff : curOff - histZone;
+                                        std::printf ("（这一跳%s正好 %s，等于一个整时区：%s）",
+                                                     j.delta > 0 ? "往前" : "往回",
+                                                     audit::spanText (zd).c_str (),
+                                                     audit::zoneMixWords (j).c_str ());
+                                    }
+                                    std::printf ("\n");
+                                    ++shown;
+                                }
+                                std::printf ("  （时钟跳过的地方，「几天前」那类话就差这么多。"
+                                             "开机秒不受影响，判重启照旧）\n");
+                            }
+                        }
+
+                        if (runsLog.truncated)
+                            std::printf ("--- 连着看（文件里 %zu 次，这里看最近 %zu 次）---\n",
+                                         runsLog.fileCount, runsLog.entries.size ());
+                        else
+                            std::printf ("--- 连着看（历史 %zu 次巡检）---\n",
+                                         runsLog.entries.size ());
+
+                        // 按名字排，结果可复现（跟 M43 排序同一个理由）
+                        std::vector<std::string> names;
+                        for (const audit::FleetLine &l : now.cars) names.push_back (l.name);
+                        std::sort (names.begin (), names.end ());
+
+                        std::size_t told = 0;
+                        for (const std::string &n : names)
+                        {
+                            const audit::Streak s = audit::runStreak (runsLog, n);
+                            if (!audit::streakWorthTelling (s)) continue;
+                            ++told;
+                            // M50/M51：这句话缺一个时间 —— 「连续坏 4 次」是刚坏的，还是三天前？
+                            const audit::LastMove mv = audit::runLastMove (runsLog, n);
+                            const audit::When     wt = audit::whenChanged (
+                                runsLog, mv, roundSec,
+                                runsLog.hasWall () ? static_cast<std::uint64_t> (std::time (nullptr))
+                                                   : wallclock::kWallUnknown,
+                                histZone);
+                            std::string when;
+                            if (wt.known)
+                            {
+                                when = " —— " + wt.text;
+                                if (!wt.note.empty ()) when += "（" + wt.note + "）";
+                            }
+                            if (s.count >= 2)
+                                std::printf ("  · %s：连续 %d 次%s%s\n", n.c_str (), s.count,
+                                             audit::runClassName (s.kind), when.c_str ());
+                            else if (!s.hasPrev)
+                                std::printf ("  · %s：这次%s（历史里第一次记到这台）\n", n.c_str (),
+                                             audit::runClassName (s.kind));
+                            else
+                                std::printf ("  · %s：这次%s（上次%s）%s\n", n.c_str (),
+                                             audit::runClassName (s.kind),
+                                             audit::runClassName (s.prevKind), when.c_str ());
+                        }
+                        if (told == 0 && runsRecorded)
+                            std::printf ("  （没有哪台车跟上次不一样，也没有连续 2 次以上的老问题）\n");
+                        if (!runsRecorded)
+                            std::printf ("  （这次没记：三层状态跟历史最后一条一样。"
+                                         "下面这几段都按历史算，不含这次；便条照滚过）\n");
+                        if (runsLog.missing > 0)
+                            std::printf ("  ★ 历史里有 %zu 处序号缺号 —— 有人删过行，"
+                                         "「连续几次」可能因此少算\n",
+                                         runsLog.missing);
+                        if (runsLog.badLines > 0)
+                            std::printf ("  ★ 历史里有 %zu 行读不出来（已跳过）；"
+                                         "其余行照用\n",
+                                         runsLog.badLines);
+
+                        // ---- 稳不稳（M46）：时好时坏 ----
+                        // 「连续坏」归上面那一段；这一段只认「来回」。
+                        // M52：补上这段时间的起止（「从什么时候开始抖」）
+                        const audit::Timeline tl2 = audit::scanRestarts (runsLog);
+                        const std::vector<audit::Flap> flaps =
+                            audit::flapCars (runsLog, names);
+                        if (!flaps.empty ())
+                        {
+                            std::printf ("--- 稳不稳（只看最近 %zu 次）---\n",
+                                         audit::kFlapWindow);
+                            for (const audit::Flap &f : flaps)
+                            {
+                                std::printf ("  · %s：时好时坏 —— 最近 %d 次里坏了 %d 次，"
+                                             "分成 %d 段",
+                                             f.name.c_str (), f.seen, f.dirty, f.bouts);
+                                if (f.firstDirtySec != 0)
+                                    std::printf ("（第一次在 %s，最近一次在 %s）",
+                                                 audit::momentWords (tl2, runsLog, roundSec,
+                                                                     f.firstDirtySec).c_str (),
+                                                 audit::momentWords (tl2, runsLog, roundSec,
+                                                                     f.lastDirtySec).c_str ());
+                                std::printf ("\n");
+                            }
+                            std::printf ("  （一段 = 一次连续的不干净；分成多段 = 中间好过。"
+                                         "连着坏一段归上面「连着看」）\n");
+                        }
+
+                        // ---- 这几天（M47）：换个画法，看走势 ----
+                        // 前两段是词，这一段是图。只画不评，刻度写在自己那行里。
+                        // M52：图是等格的，时间间隔并不等 —— 所以只报整段的起止。
+                        const std::vector<audit::Trend> strips =
+                            audit::trendCars (runsLog, names);
+                        if (!strips.empty ())
+                        {
+                            std::printf ("--- 这几天（最近 %zu 次，一格一次，"
+                                         "从左到右由旧到新）---\n",
+                                         audit::kTrendWindow);
+                            for (const audit::Trend &t : strips)
+                            {
+                                std::printf ("  · %s  ", t.name.c_str ());
+                                for (int c : t.cells)
+                                    std::printf ("%s", audit::trendGlyph (c));
+                                std::printf ("\n");
+                            }
+                            const std::size_t nw =
+                                std::min (audit::kTrendWindow, runsLog.entries.size ());
+                            const audit::SpanWords sw =
+                                audit::spanWords (tl2, runsLog, roundSec,
+                                                  audit::Span{true,
+                                                              runsLog.entries[runsLog.entries.size () - nw].sec,
+                                                              runsLog.entries.back ().sec});
+                            std::printf ("  （▁ 通过　▃ 未提供　▅ 资料不全　█ 不通过"
+                                         "　· 那次没查它%s）\n",
+                                         sw.known ? ("；" + sw.text).c_str () : "");
+                        }
+                    }
+                }
+
+                std::printf ("--- 结论 ---\n%s\n", fs.headline ().c_str ());
+
+                if (!savePath.empty ())
+                {
+                    if (savedOk)
+                        std::printf ("车队便条：已写 %s\n", savePath.c_str ());
+                    else
+                        std::printf ("车队便条：写失败 —— %s（不影响本次结论）\n", saveWhy.c_str ());
+                }
+                std::fflush (stdout);
+            }
+
+            // 滚动到内存里
+            before    = now;
+            hasBefore = true;
+            beforeOk  = true;
+
+            if (watchSec <= 0) return fs.exitCode ();
+            if (g_stop) break;
+            sleepInterruptible (watchSec * 1000L);
+        }
+
+        std::fprintf (stderr, "[watch] 收到停止信号，干净退出。\n");
+        return 0;
+    }
+
+    if (ledgerPath.empty () && streamPath.empty () && envelopePaths.empty ())
+    {
+        std::fprintf (stderr, "一层都没给：至少给 --deny-ledger / --stream / --envelope 之一\n");
+        usage (argv[0]);
+        return 2;
+    }
+
+    // --watch 时若给了 --baseline 没给 --save，就回写同一个文件：
+    // 不滚动，第二趟就会永远跟"最早的自己"比，静默判据立刻失真。
+    if (watchSec > 0 && savePath.empty () && !baselinePath.empty ()) savePath = baselinePath;
+
+    Ctx c;
+    c.ledgerPath    = ledgerPath;
+    c.streamPath    = streamPath;
+    c.envelopePaths = envelopePaths;
+    c.key           = key;
+
+    // 上次的基线只读一次（--watch 之后靠内存滚动，不再回读文件）
+    PrintOpts p;
+    p.baselinePath = baselinePath;
+    p.savePath     = savePath;
+    if (!baselinePath.empty ())
+    {
+        p.hasBefore = audit::snapshotLoad (baselinePath, p.before, p.beforeWhy);
+        p.beforeOk  = p.hasBefore;
+    }
+
+    if (watchSec <= 0)
+    {
+        // ---- 单次模式（M41 的老行为；--quiet 时按判据决定说多少）----
+        const Outcome o = runOnce (c);
+        if (!savePath.empty ()) p.savedOk = audit::snapshotSave (savePath, o.snap, p.saveWhy);
+
+        audit::Speak speak = audit::Speak::Full;
+        if (quiet)
+        {
+            const audit::Decision d = audit::decideSpeak (
+                p.hasBefore, p.beforeOk, p.before, o.snap, o.rep.exitCode (), p.savedOk);
+            speak = d.speak;
+            // 每一档都往 stderr 记一句（包括"全说"）——
+            // 日志要能回答的不是"今天怎么没报警"，而是"今天凭什么报了/没报"。
+            std::fprintf (stderr, "[quiet] %s：%s\n", audit::speakName (speak), d.why.c_str ());
+        }
+        printOutcome (o, p, speak);
+        return o.rep.exitCode ();
+    }
+
+    // ---- 循环模式（M42）----
+    std::signal (SIGINT, onStop);
+    std::signal (SIGTERM, onStop);
+
+    // 启动行走 stderr：stdout 要留给"有变化"的内容，好直接管道给告警脚本。
+    // 这一行也是"装对了没"的证据 —— 沉默的守护进程最怕的是以为自己装着。
+    std::fprintf (stderr,
+                  "[watch] 每 %ld 秒跑一次，有变化才说话；基线 %s\n"
+                  "        沉默不代表没跑：基线文件的秒会一直往前滚，那是它的心跳。\n",
+                  watchSec, savePath.empty () ? "（不落盘，只与上一趟比）" : savePath.c_str ());
+
+    for (long round = 1; !g_stop; ++round)
+    {
+        const Outcome o = runOnce (c);
+
+        // ★ 先写便条，再决定说多少：因为"便条没写出去"本身就是必须出声的理由。
+        bool savedOk = true;
+        if (!savePath.empty ()) savedOk = audit::snapshotSave (savePath, o.snap, p.saveWhy);
+
+        PrintOpts q = p;
+        q.savedOk   = savedOk;
+        const audit::Decision d = audit::decideSpeak (
+            p.hasBefore, p.beforeOk, p.before, o.snap, o.rep.exitCode (), savedOk);
+
+        if (d.speak == audit::Speak::Silence)
+            std::fprintf (stderr, "[watch] 第 %ld 趟：%s（基线已滚动，这就是心跳）\n", round,
+                          d.why.c_str ());
+        else
+            std::fprintf (stderr, "[watch] 第 %ld 趟：%s —— %s\n", round,
+                          audit::speakName (d.speak), d.why.c_str ());
+
+        printOutcome (o, q, d.speak);
+        std::fflush (stdout);
+
+        // 滚动到内存里，下一趟就跟这一趟比
+        p.before    = o.snap;
+        p.hasBefore = true;
+        p.beforeOk  = true;
+
+        if (g_stop) break;
+        sleepInterruptible (watchSec * 1000L);
+    }
+
+    std::fprintf (stderr, "[watch] 收到停止信号，干净退出。\n");
+    return 0;
+}
