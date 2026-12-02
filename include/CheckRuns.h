@@ -99,6 +99,8 @@ struct RunEntry
     std::uint32_t seq  = 0;
     std::uint32_t sec  = 0;   // 开机秒（M45 起）
     std::uint64_t wall = 0;   // 墙钟 epoch 秒（M53 起；v1 历史是 0 = 没记）
+    // M62：这一条是哪台机器记的（v3 起每行都带）。空 = 这一行没记（v1/v2）。
+    std::string   machineTag;
 
     std::vector<RunCell> cells;
 
@@ -126,6 +128,9 @@ struct RunLog
     std::size_t           fileCount = 0;  // 文件里一共有几行（含被截掉的）
     bool                  truncated = false;
     bool                  v2        = false;   // 这份历史带不带墙钟（M53）
+    // M62：1 / 2 / 3。v3 = 每行多一列机器指纹。v2 仍然留着（= ver >= 2），
+    // 老调用点不用改。
+    int                   ver       = 1;
     // M56：这份历史是在哪个时区记的（头行 TZ=）。没有就是不知道 ——
     // 不知道就按「本机现在这个时区」解释，那是老行为。
     bool                  zoneKnown = false;
@@ -166,26 +171,41 @@ inline bool parseWallDec (const std::string &s, std::uint64_t &out)
 // ---- 一行 ----
 //   v1:  R <序号4> <秒8> <名字:状态3> ... <8hex>
 //   v2:  R <序号4> <秒8> <墙钟10> <名字:状态3> ... <8hex>      ← M53
+//   v3:  R <序号4> <秒8> <墙钟10> <机器8> <名字:状态3> ... <8hex>   ← M62
 //   行尾 8hex = sha256(行前缀) 前 8 位
-inline std::string runLineBody (const RunEntry &e, bool v2 = false)
+inline std::string runLineBodyVer (const RunEntry &e, int ver)
 {
     std::string b = "R " + pad (e.seq, 4) + " " + pad (e.sec, 8);
-    if (v2) b += " " + std::to_string (e.wall);
+    if (ver >= 2) b += " " + std::to_string (e.wall);
+    if (ver >= 3) b += " " + (e.machineTag.empty () ? std::string ("-") : e.machineTag);
     for (const RunCell &c : e.cells) b += " " + c.name + ":" + c.state;
     return b;
 }
 
-inline std::string runLineText (const RunEntry &e, bool v2 = false)
+inline std::string runLineBody (const RunEntry &e, bool v2 = false)
 {
-    const std::string b = runLineBody (e, v2);
+    return runLineBodyVer (e, v2 ? 2 : 1);
+}
+
+inline std::string runLineTextVer (const RunEntry &e, int ver)
+{
+    const std::string b = runLineBodyVer (e, ver);
     return b + " " + Sha256::hex (Sha256::ofText (b)).substr (0, 8) + "\n";
 }
 
-inline bool runParseLine (const std::string &line, RunEntry &out, std::string &why,
-                          bool v2 = false)
+inline std::string runLineText (const RunEntry &e, bool v2 = false)
+{
+    return runLineTextVer (e, v2 ? 2 : 1);
+}
+
+inline bool runParseLineVer (const std::string &lineIn, RunEntry &out, std::string &why,
+                             int ver = 1)
 {
     out = RunEntry ();
     why.clear ();
+    // 容忍行尾的换行：runParse 切出来的行没有，直接递给它的字符串可能带着
+    std::string line = lineIn;
+    while (!line.empty () && (line.back () == '\n' || line.back () == '\r')) line.pop_back ();
     if (line.rfind ("R ", 0) != 0)
     {
         why = "历史里有一行不是 R 开头";
@@ -226,7 +246,7 @@ inline bool runParseLine (const std::string &line, RunEntry &out, std::string &w
     out.sec = static_cast<std::uint32_t> (sec);
 
     std::size_t firstCar = 3;
-    if (v2)
+    if (ver >= 2)
     {
         std::uint64_t wall = 0;
         if (parts.size () < 5 || !parseWallDec (parts[3], wall))
@@ -236,6 +256,29 @@ inline bool runParseLine (const std::string &line, RunEntry &out, std::string &w
         }
         out.wall = wall;
         firstCar = 4;
+    }
+    if (ver >= 3)
+    {
+        // 机器指纹列：8 位小写十六进制，没记就写 -（有这一列但不知道，跟「没有这一列」不同）
+        if (parts.size () < 6 || firstCar >= parts.size () - 1)
+        {
+            why = "历史行是 v3（带机器指纹），但少了一列";
+            return false;
+        }
+        const std::string &tag = parts[firstCar];
+        if (tag != "-")
+        {
+            bool ok = tag.size () == 8;
+            for (char c : tag)
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) ok = false;
+            if (!ok)
+            {
+                why = "历史行的机器指纹不是 8 位小写十六进制";
+                return false;
+            }
+            out.machineTag = tag;
+        }
+        firstCar += 1;
     }
     for (std::size_t i = firstCar; i + 1 < parts.size (); ++i)
     {
@@ -258,26 +301,39 @@ inline bool runParseLine (const std::string &line, RunEntry &out, std::string &w
     return true;
 }
 
-// ---- 头行（M56）----
+// 老接口（M52 起就在用）：只分 v1 / v2
+inline bool runParseLine (const std::string &line, RunEntry &out, std::string &why,
+                          bool v2 = false)
+{
+    return runParseLineVer (line, out, why, v2 ? 2 : 1);
+}
+
+// ---- 头行（M56 / M61 / M62）----
 //   DOIPRUNS 1
 //   DOIPRUNS 2
 //   DOIPRUNS 2 TZ=<秒偏移>      ← 这份历史是在哪个时区记的
+//   DOIPRUNS 2 TZ=… M=<8hex>    ← 这份历史是哪台机器记的（M61，整份只记一次）
+//   DOIPRUNS 3 TZ=<秒偏移>      ← M62：每行自带机器指纹，头行不再写 M
 //
-// ★ 为什么不升 v3
-//   行格式一个字没变，只是多了一条「解码钥匙」：墙钟列里存的还是本地时间，
-//   TZ 告诉后来的人「这个本地时间是哪儿的本地时间」。
-//   升版本会让已有的每一份 v2 都变成「老格式」，代价远大于收益。
+// ★ M56/M61 为什么不升 v3
+//   行格式一个字没变。TZ 只是「解码钥匙」，M 只是「整份的落款」——
+//   加在头行不动行格式，升版本会让已有的每一份 v2 都变成「老格式」。
+//
+// ★ M62 为什么终于升了
+//   M61 只记了「整份是谁建的」，中途换了机器继续追加就看不出来
+//   （M61 自己写下的边界）。要逐条记，就得多一列 —— 行格式真变了。
+//   所以：**新建文件写 v3；老文件继续按它自己的格式追加，一个字不改。**
+//   读得懂 1 / 2 / 3 三种；不自动迁移（重写全文是人换新文件的事）。
+//
+// ★ v3 的头行不带 M=
+//   每一条都带，头行再写一份就有两个真相，会打架。头行写 M= 按坏行处理。
 //
 // ★ TZ 缺了不猜
 //   老 v2 文件没有 TZ —— 那就是「不知道当时在哪个时区」，
 //   按本机现在这个时区解释（M53/M54 的老行为），并且报告里明说。
-// ★ M61：头行再多一个可选的 M=<8 位十六进制> —— 这份历史是哪台机器记的
-//   DOIPRUNS 2 TZ=28800 M=1a2b3c4d
-//   键的顺序不固定（TZ 可以没有），但键都认；有不认识的键就整份不认 ——
-//   版本行读不懂，后面的行也就没法确定怎么读。
-//   仍然**不升 v3**：行格式一个字没变，跟 M56 的 TZ 一个道理。
 struct Head
 {
+    int         ver          = 1;   // 1 / 2 / 3
     bool        v2           = false;
     bool        zoneKnown    = false;
     int         zoneSec      = 0;
@@ -302,14 +358,15 @@ inline bool parseHeadFull (const std::string &line, Head &h, std::string &why)
 
     if (toks.size () < 2 || toks[0] != "DOIPRUNS")
     {
-        why = "历史文件版本行不对（要 DOIPRUNS 1 / 2 / 2 TZ=… M=…）";
+        why = "历史文件版本行不对（要 DOIPRUNS 1 / 2 / 2 TZ=… M=… / 3 TZ=…）";
         return false;
     }
-    if (toks[1] == "1")      h.v2 = false;
-    else if (toks[1] == "2") h.v2 = true;
+    if (toks[1] == "1")      { h.ver = 1; h.v2 = false; }
+    else if (toks[1] == "2") { h.ver = 2; h.v2 = true; }
+    else if (toks[1] == "3") { h.ver = 3; h.v2 = true; }
     else
     {
-        why = "历史文件版本行不对（要 DOIPRUNS 1 / 2 / 2 TZ=… M=…）";
+        why = "历史文件版本行不对（要 DOIPRUNS 1 / 2 / 2 TZ=… M=… / 3 TZ=…）";
         return false;
     }
 
@@ -362,6 +419,12 @@ inline bool parseHeadFull (const std::string &line, Head &h, std::string &why)
         }
         if (t.rfind ("M=", 0) == 0)
         {
+            if (h.ver >= 3)
+            {
+                // v3 每一条都带指纹，头行再写就是两个真相
+                why = "历史文件是 v3（每行都带机器指纹），版本行里不该再写 M=";
+                return false;
+            }
             if (sawMach)
             {
                 why = "历史文件版本行里的机器指纹写了两遍";
@@ -433,23 +496,26 @@ inline bool runParse (const std::string &text, RunLog &out, std::string &why)
         return false;
     }
     bool v2 = false;
+    int  ver = 1;
     {
         Head h;
         if (!parseHeadFull (lines[0], h, why)) return false;
+        ver              = h.ver;
         v2               = h.v2;
         out.zoneKnown    = h.zoneKnown;
         out.zoneSec      = h.zoneSec;
         out.machineKnown = h.machineKnown;
         out.machineTag   = h.machineTag;
     }
-    out.v2 = v2;
+    out.v2  = v2;
+    out.ver = ver;
 
     std::vector<RunEntry> all;
     for (std::size_t i = 1; i < lines.size (); ++i)
     {
         RunEntry    e;
         std::string w;
-        if (!runParseLine (lines[i], e, w, out.v2))
+        if (!runParseLineVer (lines[i], e, w, ver))
         {
             ++out.badLines;   // 一行坏了只丢这一行 —— 追加式流水必须这样
             continue;
@@ -514,12 +580,19 @@ inline bool runNextSeq (const RunLog &log, std::uint32_t &next)
 //
 // M61：再带上机器指纹（M=8 位）。machineTag 传空就不带 —— 同上。
 // 只在**新建文件**时写；已有文件的头行一个字不动（追加式的老规矩）。
+//
+// M62：写入版本由 ver 决定（1 / 2 / 3）。
+//   ver = 3 → 新建时头行只写 `DOIPRUNS 3 [TZ=…]`（M 在每一行里），
+//             每一行都带 machineTag；machineTag 空就写 `-`（有这一列但不知道）。
+//   老文件继续用它自己的 ver 追加 —— 不偷偷升格式。
 inline constexpr int kZoneUnset = -999999;
 
 inline bool runAppend (const std::string &path, const RunEntry &e, bool fileExists,
                        std::string &why, bool v2 = false, int zoneSec = kZoneUnset,
-                       const std::string &machineTag = std::string ())
+                       const std::string &machineTag = std::string (), int ver = 0)
 {
+    if (ver == 0) ver = v2 ? 2 : 1;
+
     std::FILE *f = std::fopen (path.c_str (), fileExists ? "ab" : "wb");
     if (f == nullptr)
     {
@@ -529,21 +602,106 @@ inline bool runAppend (const std::string &path, const RunEntry &e, bool fileExis
     std::string out;
     if (!fileExists)
     {
-        if (!v2) out = "DOIPRUNS 1\n";
+        if (ver == 1) out = "DOIPRUNS 1\n";
         else
         {
-            out = "DOIPRUNS 2";
+            out = (ver >= 3) ? "DOIPRUNS 3" : "DOIPRUNS 2";
             if (zoneSec != kZoneUnset) out += " TZ=" + std::to_string (zoneSec);
-            if (!machineTag.empty ()) out += " M=" + machineTag;
+            // v3 的指纹在行里，头行不写（M62）
+            if (ver < 3 && !machineTag.empty ()) out += " M=" + machineTag;
             out += "\n";
         }
     }
-    out += runLineText (e, v2);
+    RunEntry row = e;
+    if (ver >= 3 && row.machineTag.empty ()) row.machineTag = machineTag;
+    out += runLineTextVer (row, ver);
     const bool ok = std::fwrite (out.data (), 1, out.size (), f) == out.size () &&
                     std::fflush (f) == 0;
     std::fclose (f);
     if (!ok) why = "历史文件写失败（" + path + "）";
     return ok;
+}
+
+// ---- 这份历史被几台机器记过（M62）----
+// v3 每行都带指纹；v1/v2 的行没有 —— 那就不参与（只能靠头行的 M=，见 M61）。
+//
+// ★ 为什么要扫全表而不是只看最后一条
+//   「中途换了机器继续追加」正是 M61 写下的边界。只有逐条比，
+//   才能说清「第几条起换的」。这也正是升 v3 的全部理由。
+struct Machines
+{
+    int         count   = 0;      // 出现过几台不同的机器
+    bool        changed = false;  // 中途换过
+    std::size_t at      = 0;      // 第一次换的下标（0 基）
+    std::string from, to;         // 换之前 / 换之后
+    std::string first;            // 第一条记了指纹的行是哪台（count==1 时就是唯一那台）
+};
+
+inline Machines scanMachines (const RunLog &log)
+{
+    Machines                 m;
+    std::vector<std::string> seen;
+    std::string              prev;
+    bool                     hasPrev = false;
+    for (std::size_t i = 0; i < log.entries.size (); ++i)
+    {
+        const std::string &t = log.entries[i].machineTag;
+        if (t.empty ()) continue;   // 没记指纹的行不参与
+        if (m.first.empty ()) m.first = t;
+
+        bool isNew = true;
+        for (const std::string &s : seen)
+            if (s == t) { isNew = false; break; }
+        if (isNew) seen.push_back (t);
+
+        if (hasPrev && t != prev && !m.changed)
+        {
+            m.changed = true;
+            m.at      = i;
+            m.from    = prev;
+            m.to      = t;
+        }
+        prev    = t;
+        hasPrev = true;
+    }
+    m.count = static_cast<int> (seen.size ());
+    return m;
+}
+
+// 最后一段「连续同一台机器」的行。M60 的硬判据只在同一台机器上成立，
+// 所以换了机器以后，只能拿最后那段比 —— 前面那台的基准跟这台没有可比性。
+// 整份都没记指纹（v1/v2）时原样返回（那就是老行为）。
+inline RunLog lastMachineSegment (const RunLog &log)
+{
+    RunLog out;
+    out.badLines     = log.badLines;
+    out.missing      = log.missing;
+    out.fileCount    = log.fileCount;
+    out.truncated    = log.truncated;
+    out.v2           = log.v2;
+    out.ver          = log.ver;
+    out.zoneKnown    = log.zoneKnown;
+    out.zoneSec      = log.zoneSec;
+    out.machineKnown = log.machineKnown;
+    out.machineTag   = log.machineTag;
+    if (log.entries.empty ()) return out;
+
+    const std::size_t n = log.entries.size ();
+
+    // 基准 = 最后一条记了指纹的行（v3 里就是最后一条）
+    std::string base;
+    for (std::size_t k = n; k-- > 0;)
+        if (!log.entries[k].machineTag.empty ()) { base = log.entries[k].machineTag; break; }
+
+    std::size_t start = 0;
+    for (std::size_t k = n; k-- > 0;)
+    {
+        const std::string &t = log.entries[k].machineTag;
+        if (!t.empty () && t != base) { start = k + 1; break; }
+    }
+    out.entries.assign (log.entries.begin () + static_cast<std::ptrdiff_t> (start),
+                        log.entries.end ());
+    return out;
 }
 
 // ---- 连着看 ----

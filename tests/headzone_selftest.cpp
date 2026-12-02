@@ -63,7 +63,8 @@ int main ()
             "A4 负偏移（西五区）也认");
         ck (audit::parseHead ("DOIPRUNS 2 TZ=19800", v2, zk, zs, why) && zs == 19800,
             "A5 半小时时区 19800（+5:30）不被截断");
-        ck (!audit::parseHead ("DOIPRUNS 3", v2, zk, zs, why), "A6 版本行 3 不认（不假装读得懂未来）");
+        ck (!audit::parseHead ("DOIPRUNS 4", v2, zk, zs, why),
+    "A6 版本行 4 不认（不假装读得懂未来；3 从 M62 起是真的了）");
         ck (!audit::parseHead ("DOIPRUNS 2 TZ=abc", v2, zk, zs, why),
             "A7 TZ 不是十进制就不认整份（宁可不读，不猜）");
     }

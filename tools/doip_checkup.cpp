@@ -605,8 +605,11 @@ int main (int argc, char **argv)
                     audit::runNextSeq (runsLog, re.seq);
                     re.sec = roundSec;   // 与便条同一个秒（M49）：两份记录才指得准同一趟
                     // M53：新文件写 v2（带墙钟）；老文件沿用它的版本，不偷偷升级格式
-                    const bool writeV2 = !runsExist || runsLog.v2;
+                    // M62：新文件写 v3（每行再带机器指纹）；已有的 v1/v2 继续按原样追加
+                    const int writeVer = (!runsExist || runsLog.ver >= 3) ? 3 : (runsLog.v2 ? 2 : 1);
+                    const bool writeV2 = writeVer >= 2;
                     if (writeV2) re.wall = static_cast<std::uint64_t> (std::time (nullptr));
+                    if (writeVer >= 3) re.machineTag = myTag;
                     for (const audit::FleetLine &l : now.cars)
                     {
                         audit::RunCell cell;
@@ -632,7 +635,7 @@ int main (int argc, char **argv)
                         // M56：新建文件时把头行的时区写上（老文件不改头 —— 追加式，不重写）
                         const int headZone = curOffKnown ? curOff : audit::kZoneUnset;
                         if (audit::runAppend (runsPath, re, runsExist, runsWhy, writeV2,
-                                              headZone, myTag))
+                                              headZone, myTag, writeVer))
                             runsLog.entries.push_back (re);   // 内存里补上，好算连续
                         else
                             runsOk = false;
@@ -803,22 +806,46 @@ int main (int argc, char **argv)
                         //
                         // ★ M61：这条判据有个前提 —— **得是同一台机器**。
                         //   两台机器各有各的开机基准，谁前谁后本来就没有约束。
-                        //   以前这个前提没人验（报告只会说「先查这份历史是不是这台机器记的」），
-                        //   现在头行带 M=，能比就直接比；不是同一台就**不判**，改说实话。
-                        const bool machineDiff = runsLog.machineKnown && !myTag.empty () &&
-                                                 runsLog.machineTag != myTag;
-                        if (machineDiff)
+                        // ★ M62：v3 每一条都带指纹，所以「中途换过机器」终于看得见。
+                        //   混了多台 → 只拿最后一段比，并说清从第几条起换的；
+                        //   整份都是另一台 → 不判；同一台 → 照判。
+                        audit::Machines mach;
+                        if (runsLog.ver >= 3) mach = audit::scanMachines (runsLog);
+
+                        const bool headDiff = runsLog.ver < 3 && runsLog.machineKnown &&
+                                              !myTag.empty () && runsLog.machineTag != myTag;
+                        const bool onlyOther = runsLog.ver >= 3 && !mach.changed && mach.count == 1 &&
+                                               !myTag.empty () && mach.first != myTag;
+                        const bool machineDiff = headDiff || onlyOther;
+
+                        if (mach.changed)
                         {
                             std::printf ("--- 这份历史是哪台机器记的 ---\n");
+                            std::printf ("  · 混了 %d 台机器记的：第 %zu 条起从 %s 换成了 %s\n",
+                                         mach.count, mach.at + 1, mach.from.c_str (),
+                                         mach.to.c_str ());
+                            std::printf ("    （v3 每一条都带指纹；下面比时间只拿最后那段比 ——"
+                                         " 两台机器的开机基准本来就没有可比性）\n");
+                        }
+                        else if (machineDiff)
+                        {
+                            const std::string &other = (runsLog.ver >= 3) ? mach.first
+                                                                          : runsLog.machineTag;
+                            std::printf ("--- 这份历史是哪台机器记的 ---\n");
                             std::printf ("  · 是另一台机器记的（它 %s，本机 %s）\n",
-                                         runsLog.machineTag.c_str (), myTag.c_str ());
+                                         other.c_str (), myTag.c_str ());
                             std::printf ("    （换机器读，时间只能按它自己的表看；跨机器的先后"
                                          "没法互相比，所以这里不判「对不对得上」）\n");
                         }
-                        else
+
+                        if (!machineDiff)
                         {
+                            // v3 混了机器时只比最后那一段；v1/v2 原样比整份
+                            const audit::RunLog seg = (runsLog.ver >= 3)
+                                                          ? audit::lastMachineSegment (runsLog)
+                                                          : runsLog;
                             const audit::Drift dr = audit::scanZoneDrift (
-                                runsLog,
+                                seg,
                                 runsLog.hasWall () ? static_cast<std::uint64_t> (std::time (nullptr))
                                                    : wallclock::kWallUnknown,
                                 roundSec);
@@ -833,7 +860,7 @@ int main (int argc, char **argv)
                                 else
                                     std::printf ("    （不是整时区，先查这份历史是不是这台机器记的）\n");
                                 // M61：前提没验过的时候要说出来，不能假装这条判据是铁的
-                                if (!runsLog.machineKnown)
+                                if (runsLog.ver < 3 && !runsLog.machineKnown)
                                     std::printf ("    （这份历史没记是哪台机器记的 —— "
                                                  "这条只在同一台机器上才硬）\n");
                                 else if (myTag.empty ())

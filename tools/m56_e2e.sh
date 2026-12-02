@@ -115,7 +115,7 @@ echo "=== 段一：新文件把时区写进头行 ==="
 NEW="$TMP/new.txt"
 TZ=Asia/Shanghai "$CK" --fleet "$F2" --key "$KEY1" --runs "$NEW" > "$TMP/0.out" 2>&1
 ck "1" "$([ -s "$NEW" ] && echo 1 || echo 0)" "新历史写出来了"
-ck "1" "$(head -1 "$NEW" | grep -qE '^DOIPRUNS 2 TZ=28800( M=[0-9a-f]{8})?$' && echo 1 || echo 0)" \
+ck "1" "$(head -1 "$NEW" | grep -qE '^DOIPRUNS [23] TZ=28800( M=[0-9a-f]{8})?$' && echo 1 || echo 0)" \
     "★ 头行带上了记的时候的时区（+8 = 28800 秒；M61 起后面还可能有 M=）"
 
 # ============================================================================

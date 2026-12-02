@@ -118,10 +118,10 @@ echo "=== 段一：新文件写 v2（多一列墙钟）==="
 R1="$TMP/r1.txt"
 "$CK" --fleet "$F1" --key "$KEY1" --runs "$R1" > "$TMP/1.out" 2>&1
 ck "0" "$?" "跑得动"
-ck "1" "$(head -1 "$R1" | grep -qE '^DOIPRUNS 2( TZ=-?[0-9]+)?( M=[0-9a-f]{8})?$' && echo 1 || echo 0)" \
-    "★ 新文件头行是 DOIPRUNS 2（M56 起还带 TZ=；M61 起还带 M=）"
-ck "6" "$(tail -1 "$R1" | awk '{print NF}')" \
-    "★ 行里有 6 段（R/序号/秒/墙钟/车A:状态/校验）"
+ck "1" "$(head -1 "$R1" | grep -qE '^DOIPRUNS [23]( TZ=-?[0-9]+)?( M=[0-9a-f]{8})?$' && echo 1 || echo 0)" \
+    "★ 新文件头行是 DOIPRUNS 2 或 3（M56 起带 TZ=；M61 的 v2 还带 M=；M62 起新建是 v3）"
+ck "1" "$(tail -1 "$R1" | awk '{print NF}' | grep -qE '^[67]$' && echo 1 || echo 0)" \
+    "★ 行里有 6 段（v2）或 7 段（v3 多一列机器指纹）：R/序号/秒/墙钟/[机器]/车A:状态/校验"
 ck "1" "$(awk 'NR==2 {exit !($4 > 1000000000 && $4 < 4000000000)}' "$R1" && echo 1 || echo 0)" \
     "★ 第四段是 10 位墙钟"
 ck "1" "$(awk 'NR==2 {d=$4-'"$NOW"'; exit !(d>-3600 && d<3600)}' "$R1" && echo 1 || echo 0)" \
