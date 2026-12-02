@@ -49,6 +49,7 @@
 #include "ClockJump.h"
 #include "LocalZone.h"
 #include "ZoneDrift.h"
+#include "MachineTag.h"
 
 using namespace doip;
 
@@ -387,6 +388,8 @@ int main (int argc, char **argv)
     long watchSec  = 0;
     // M57：人手指定「这份历史是在哪个时区记的」。没给就是 kZoneUnset。
     int  tzArgSec  = audit::kZoneUnset;
+    // M61：本机指纹。算不出来就是空串 —— 那就什么都不带、什么都不比。
+    const std::string myTag = doip::machine::tag ();
 
     for (int i = 1; i < argc; ++i)
     {
@@ -629,7 +632,7 @@ int main (int argc, char **argv)
                         // M56：新建文件时把头行的时区写上（老文件不改头 —— 追加式，不重写）
                         const int headZone = curOffKnown ? curOff : audit::kZoneUnset;
                         if (audit::runAppend (runsPath, re, runsExist, runsWhy, writeV2,
-                                              headZone))
+                                              headZone, myTag))
                             runsLog.entries.push_back (re);   // 内存里补上，好算连续
                         else
                             runsOk = false;
@@ -797,13 +800,30 @@ int main (int argc, char **argv)
                         // 判据是硬的：同一次开机里 wall - sec 恒定（= 那次开机的 epoch 基准）；
                         // 历史最后一次开机的基准若比这一次的还晚，时间就不可能这样。
                         // 反过来（历史偏早）和「关机很久」分不开，不猜、不吭声。
+                        //
+                        // ★ M61：这条判据有个前提 —— **得是同一台机器**。
+                        //   两台机器各有各的开机基准，谁前谁后本来就没有约束。
+                        //   以前这个前提没人验（报告只会说「先查这份历史是不是这台机器记的」），
+                        //   现在头行带 M=，能比就直接比；不是同一台就**不判**，改说实话。
+                        const bool machineDiff = runsLog.machineKnown && !myTag.empty () &&
+                                                 runsLog.machineTag != myTag;
+                        if (machineDiff)
+                        {
+                            std::printf ("--- 这份历史是哪台机器记的 ---\n");
+                            std::printf ("  · 是另一台机器记的（它 %s，本机 %s）\n",
+                                         runsLog.machineTag.c_str (), myTag.c_str ());
+                            std::printf ("    （换机器读，时间只能按它自己的表看；跨机器的先后"
+                                         "没法互相比，所以这里不判「对不对得上」）\n");
+                        }
+                        else
                         {
                             const audit::Drift dr = audit::scanZoneDrift (
                                 runsLog,
                                 runsLog.hasWall () ? static_cast<std::uint64_t> (std::time (nullptr))
                                                    : wallclock::kWallUnknown,
                                 roundSec);
-                            if (dr.known && dr.impossible)                            {
+                            if (dr.known && dr.impossible)
+                            {
                                 std::printf ("--- 时间对不对得上（这份历史 vs 这台机器）---\n");
                                 std::printf ("  · 历史最后一次开机比这台机器这一次开机还晚 %s —— 不可能\n",
                                              audit::driftText (dr.skew).c_str ());
@@ -812,6 +832,12 @@ int main (int argc, char **argv)
                                                  "下面「几天前」那类话都偏这么多）\n");
                                 else
                                     std::printf ("    （不是整时区，先查这份历史是不是这台机器记的）\n");
+                                // M61：前提没验过的时候要说出来，不能假装这条判据是铁的
+                                if (!runsLog.machineKnown)
+                                    std::printf ("    （这份历史没记是哪台机器记的 —— "
+                                                 "这条只在同一台机器上才硬）\n");
+                                else if (myTag.empty ())
+                                    std::printf ("    （本机算不出自己的指纹，没法确认是不是同一台）\n");
                             }
                         }
 

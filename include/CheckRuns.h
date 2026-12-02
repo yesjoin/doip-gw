@@ -130,6 +130,10 @@ struct RunLog
     // 不知道就按「本机现在这个时区」解释，那是老行为。
     bool                  zoneKnown = false;
     int                   zoneSec   = 0;
+    // M61：这份历史是哪台机器记的（头行 M=，8 位十六进制）。
+    // 没有就是不知道 —— 那就不能拿「同一台机器」的硬判据（M60）去硬判。
+    bool                  machineKnown = false;
+    std::string           machineTag;
 
     bool empty () const { return entries.empty (); }
     const RunEntry *last () const { return entries.empty () ? nullptr : &entries.back (); }
@@ -267,61 +271,138 @@ inline bool runParseLine (const std::string &line, RunEntry &out, std::string &w
 // ★ TZ 缺了不猜
 //   老 v2 文件没有 TZ —— 那就是「不知道当时在哪个时区」，
 //   按本机现在这个时区解释（M53/M54 的老行为），并且报告里明说。
+// ★ M61：头行再多一个可选的 M=<8 位十六进制> —— 这份历史是哪台机器记的
+//   DOIPRUNS 2 TZ=28800 M=1a2b3c4d
+//   键的顺序不固定（TZ 可以没有），但键都认；有不认识的键就整份不认 ——
+//   版本行读不懂，后面的行也就没法确定怎么读。
+//   仍然**不升 v3**：行格式一个字没变，跟 M56 的 TZ 一个道理。
+struct Head
+{
+    bool        v2           = false;
+    bool        zoneKnown    = false;
+    int         zoneSec      = 0;
+    bool        machineKnown = false;
+    std::string machineTag;
+};
+
+inline bool parseHeadFull (const std::string &line, Head &h, std::string &why)
+{
+    h = Head ();
+
+    // 按空格切
+    std::vector<std::string> toks;
+    std::size_t              i = 0;
+    while (i < line.size ())
+    {
+        while (i < line.size () && line[i] == ' ') ++i;
+        std::size_t b = i;
+        while (i < line.size () && line[i] != ' ') ++i;
+        if (i > b) toks.push_back (line.substr (b, i - b));
+    }
+
+    if (toks.size () < 2 || toks[0] != "DOIPRUNS")
+    {
+        why = "历史文件版本行不对（要 DOIPRUNS 1 / 2 / 2 TZ=… M=…）";
+        return false;
+    }
+    if (toks[1] == "1")      h.v2 = false;
+    else if (toks[1] == "2") h.v2 = true;
+    else
+    {
+        why = "历史文件版本行不对（要 DOIPRUNS 1 / 2 / 2 TZ=… M=…）";
+        return false;
+    }
+
+    bool sawZone = false;
+    bool sawMach = false;
+    for (std::size_t k = 2; k < toks.size (); ++k)
+    {
+        const std::string &t = toks[k];
+        if (t.rfind ("TZ=", 0) == 0)
+        {
+            if (sawZone)
+            {
+                why = "历史文件版本行里的时区写了两遍";
+                return false;
+            }
+            sawZone              = true;
+            const std::string num = t.substr (3);
+            if (num.empty () || num.size () > 7)
+            {
+                why = "历史文件版本行里的时区写坏了（要 TZ=<秒偏移>）";
+                return false;
+            }
+            std::size_t j   = 0;
+            bool        neg = false;
+            if (num[0] == '-') { neg = true; j = 1; }
+            if (j >= num.size ())
+            {
+                why = "历史文件版本行里的时区写坏了（只有一个负号）";
+                return false;
+            }
+            long v = 0;
+            for (; j < num.size (); ++j)
+            {
+                if (num[j] < '0' || num[j] > '9')
+                {
+                    why = "历史文件版本行里的时区不是十进制";
+                    return false;
+                }
+                v = v * 10 + (num[j] - '0');
+                // ±14 小时是现实时区的上限（UTC+14 基里巴斯）；留到 100000 只为挡住胡说
+                if (v > 100000)
+                {
+                    why = "历史文件版本行里的时区大得不像时区";
+                    return false;
+                }
+            }
+            h.zoneKnown = true;
+            h.zoneSec   = static_cast<int> (neg ? -v : v);
+            continue;
+        }
+        if (t.rfind ("M=", 0) == 0)
+        {
+            if (sawMach)
+            {
+                why = "历史文件版本行里的机器指纹写了两遍";
+                return false;
+            }
+            sawMach              = true;
+            const std::string tg = t.substr (2);
+            bool              ok = tg.size () == 8;
+            for (char c : tg)
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) ok = false;
+            if (!ok)
+            {
+                why = "历史文件版本行里的机器指纹写坏了（要 M=<8 位小写十六进制>）";
+                return false;
+            }
+            h.machineKnown = true;
+            h.machineTag   = tg;
+            continue;
+        }
+        why = "历史文件版本行里有看不懂的字段（只认 TZ= 和 M=）";
+        return false;
+    }
+
+    if (!h.v2 && (h.zoneKnown || h.machineKnown))
+    {
+        why = "历史文件是 v1，版本行里就不该有时区 / 机器指纹";
+        return false;
+    }
+    return true;
+}
+
+// 老接口（M56 起就在用）：只关心版本和时区
 inline bool parseHead (const std::string &line, bool &v2, bool &zoneKnown, int &zoneSec,
                        std::string &why)
 {
-    v2        = false;
-    zoneKnown = false;
-    zoneSec   = 0;
-
-    if (line == "DOIPRUNS 1") return true;
-    if (line == "DOIPRUNS 2")
-    {
-        v2 = true;
-        return true;
-    }
-
-    static const std::string k2 = "DOIPRUNS 2 TZ=";
-    if (line.rfind (k2, 0) == 0)
-    {
-        const std::string num = line.substr (k2.size ());
-        if (num.empty () || num.size () > 7)
-        {
-            why = "历史文件版本行里的时区写坏了（要 TZ=<秒偏移>）";
-            return false;
-        }
-        std::size_t i   = 0;
-        bool        neg = false;
-        if (num[0] == '-') { neg = true; i = 1; }
-        if (i >= num.size ())
-        {
-            why = "历史文件版本行里的时区写坏了（只有一个负号）";
-            return false;
-        }
-        long v = 0;
-        for (; i < num.size (); ++i)
-        {
-            if (num[i] < '0' || num[i] > '9')
-            {
-                why = "历史文件版本行里的时区不是十进制";
-                return false;
-            }
-            v = v * 10 + (num[i] - '0');
-            // ±14 小时是现实时区的上限（UTC+14 基里巴斯）；留到 100000 只为挡住胡说
-            if (v > 100000)
-            {
-                why = "历史文件版本行里的时区大得不像时区";
-                return false;
-            }
-        }
-        v2        = true;
-        zoneKnown = true;
-        zoneSec   = static_cast<int> (neg ? -v : v);
-        return true;
-    }
-
-    why = "历史文件版本行不对（要 DOIPRUNS 1 / 2 / 2 TZ=…）";
-    return false;
+    Head h;
+    if (!parseHeadFull (line, h, why)) return false;
+    v2        = h.v2;
+    zoneKnown = h.zoneKnown;
+    zoneSec   = h.zoneSec;
+    return true;
 }
 
 // ---- 整份 ----
@@ -352,7 +433,15 @@ inline bool runParse (const std::string &text, RunLog &out, std::string &why)
         return false;
     }
     bool v2 = false;
-    if (!parseHead (lines[0], v2, out.zoneKnown, out.zoneSec, why)) return false;
+    {
+        Head h;
+        if (!parseHeadFull (lines[0], h, why)) return false;
+        v2               = h.v2;
+        out.zoneKnown    = h.zoneKnown;
+        out.zoneSec      = h.zoneSec;
+        out.machineKnown = h.machineKnown;
+        out.machineTag   = h.machineTag;
+    }
     out.v2 = v2;
 
     std::vector<RunEntry> all;
@@ -422,10 +511,14 @@ inline bool runNextSeq (const RunLog &log, std::uint32_t &next)
 //
 // M56：新文件的头行带上记的时候的时区（TZ=秒偏移）。zoneSec 传 kZoneUnset
 // （或者不知道）就不带 —— 宁可不知道，也不编一个。
+//
+// M61：再带上机器指纹（M=8 位）。machineTag 传空就不带 —— 同上。
+// 只在**新建文件**时写；已有文件的头行一个字不动（追加式的老规矩）。
 inline constexpr int kZoneUnset = -999999;
 
 inline bool runAppend (const std::string &path, const RunEntry &e, bool fileExists,
-                       std::string &why, bool v2 = false, int zoneSec = kZoneUnset)
+                       std::string &why, bool v2 = false, int zoneSec = kZoneUnset,
+                       const std::string &machineTag = std::string ())
 {
     std::FILE *f = std::fopen (path.c_str (), fileExists ? "ab" : "wb");
     if (f == nullptr)
@@ -437,8 +530,13 @@ inline bool runAppend (const std::string &path, const RunEntry &e, bool fileExis
     if (!fileExists)
     {
         if (!v2) out = "DOIPRUNS 1\n";
-        else if (zoneSec == kZoneUnset) out = "DOIPRUNS 2\n";
-        else out = "DOIPRUNS 2 TZ=" + std::to_string (zoneSec) + "\n";
+        else
+        {
+            out = "DOIPRUNS 2";
+            if (zoneSec != kZoneUnset) out += " TZ=" + std::to_string (zoneSec);
+            if (!machineTag.empty ()) out += " M=" + machineTag;
+            out += "\n";
+        }
     }
     out += runLineText (e, v2);
     const bool ok = std::fwrite (out.data (), 1, out.size (), f) == out.size () &&
