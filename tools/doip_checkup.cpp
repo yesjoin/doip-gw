@@ -50,6 +50,7 @@
 #include "LocalZone.h"
 #include "ZoneDrift.h"
 #include "MachineTag.h"
+#include "RunLock.h"
 
 using namespace doip;
 
@@ -98,7 +99,12 @@ void usage (const char *me)
         "                    ★ 正常不用给：新文件头行自带 TZ=，老文件按本机这个时区解释。\n"
         "                    ★ 只在「老文件、又在别的时区打开」时才需要人说话：\n"
         "                      带符号是小时（+8 / -5 / +5:30），不带符号是秒（28800）。\n"
-        "                      给了就以你为准，并且明说它和历史头行一致不一致。\n",
+        "                      给了就以你为准，并且明说它和历史头行一致不一致。\n"
+        "      --runs-wait 毫秒（M63）：加锁等多久。默认 2000。\n"
+        "                    ★ 为什么要锁：追加一行是「读最后一条 → 算序号 → 写」，\n"
+        "                      两个人同时跑会写出同一个序号。锁是 <--runs>.lock。\n"
+        "                    ★ 等不到就**不记**，报告照出，并且明说这次为什么没记。\n"
+        "                      0 = 不等，只试一次（脚本里要立刻给结论就用这个）。\n",
         me);
 }
 
@@ -388,6 +394,10 @@ int main (int argc, char **argv)
     long watchSec  = 0;
     // M57：人手指定「这份历史是在哪个时区记的」。没给就是 kZoneUnset。
     int  tzArgSec  = audit::kZoneUnset;
+    // M63：写历史前先拿锁，等这么久（毫秒）。默认 2 秒 ——
+    // 撞上的通常只是另一趟巡检正在写，等一下就过去了。
+    int  runsWaitMs = 2000;
+    bool runsWaitGiven = false;
     // M61：本机指纹。算不出来就是空串 —— 那就什么都不带、什么都不比。
     const std::string myTag = doip::machine::tag ();
 
@@ -413,6 +423,20 @@ int main (int argc, char **argv)
                 std::fprintf (stderr, "%s\n", why.c_str ());
                 return 2;
             }
+        }
+        else if (std::strcmp (a, "--runs-wait") == 0 && i + 1 < argc)
+        {
+            // M63：等锁的上限。0 是合法值（只试一次），负数不是。
+            // 上限 60 秒：再长就是在替人做「要不要一直等」的决定，那是 cron 该管的事。
+            char      *end = nullptr;
+            const long v   = std::strtol (argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0' || v < 0 || v > 60000)
+            {
+                std::fprintf (stderr, "--runs-wait 要一个 0..60000 的毫秒数（0 = 不等）\n");
+                return 2;
+            }
+            runsWaitMs = static_cast<int> (v);
+            runsWaitGiven = true;
         }
         else if (std::strcmp (a, "--watch") == 0 && i + 1 < argc)
         {
@@ -468,6 +492,16 @@ int main (int argc, char **argv)
         std::fprintf (stderr,
                       "--tz 只跟 --runs 一起用：它回答的是「这份历史是哪个时区记的」，\n"
                       "  没有历史就没有时刻要解释。\n");
+        return 2;
+    }
+
+    // M63：--runs-wait 也一样 —— 它是「等锁多久」，没有要写的文件就没锁可等。
+    // 静默接受一个什么都没做的参数，比拒绝更坏：人以为它生效了。
+    if (runsWaitGiven && runsPath.empty ())
+    {
+        std::fprintf (stderr,
+                      "--runs-wait 只跟 --runs 一起用：它说的是「写历史前等锁多久」，\n"
+                      "  没有历史就没有锁要等。\n");
         return 2;
     }
 
@@ -568,8 +602,14 @@ int main (int argc, char **argv)
             bool          runsOk    = true;
             bool          runsExist = false;
             bool          runsRecorded = true;   // M49：这次有没有真记一条
+            // M63：没拿到锁就不写。runsBusy 用来区分「别人在写」和「加不上锁」——
+            // 这两种没记上，人要做的事完全不同（等一会儿 / 去看权限）。
+            bool          runsLocked = false;
+            bool          runsBusy   = false;
+            std::string   runsLockWhy;
             std::string   runsWhy;
             audit::RunLog runsLog;
+            doip::runlock::Lock runsLock;   // 活到这段结束，析构时自动放
             audit::RecordAgree recCheck;   // M48：两份记录的自洽校验（没有第二份就保持空）
             // M56：这份历史的「几点」该按哪个时区说 —— 头行记了就按它，没记就按本机现在这个。
             // M57：人给了 --tz 就按人给的（人知道这份文件是从哪儿拷来的）。
@@ -579,6 +619,33 @@ int main (int argc, char **argv)
             int        zoneSrc     = 2;   // 0=头行 1=--tz 2=本机现在
             if (!runsPath.empty ())
             {
+                // ---- 先拿锁，再读（M63）----
+                // 必须在这个顺序上：锁要盖住「读最后一条 → 算序号 → 写」整段。
+                // 只锁「写」是不够的 —— 两个人可以先后读到同一个最后一条，
+                // 然后排队各写一行同一个序号，文件看起来完全正常。
+                //
+                // 拿不到也不放弃报告：照读（读不加锁最多读到半行，runLoad 本来
+                // 就把坏行只丢那一行），只是这次不写，并且明说。
+                const doip::runlock::Got got =
+                    doip::runlock::acquire (runsLock, runsPath + ".lock", runsWaitMs, runsLockWhy);
+                runsLocked = (got == doip::runlock::Got::ok);
+                runsBusy   = (got == doip::runlock::Got::busy);
+                if (!runsLocked)
+                {
+                    runsLockWhy = doip::runlock::lockWords (got, runsPath + ".lock", runsWaitMs);
+                    // ★ failed 和 busy 不是一类事：
+                    //   busy        = 有人在写，等一会儿再跑就好
+                    //   failed      = 这个路径根本用不了（目录不存在 / 权限不对）
+                    //                 —— 那和「历史写不进去」是同一个问题，归到那条去说，
+                    //                 让「等一会儿就好了」别把它糊过去。
+                    //   unsupported = 盘不支持锁，写还是能写，只是可能重号 → 归 busy 那类（只提醒，不改退出码）。
+                    if (got == doip::runlock::Got::failed)
+                    {
+                        runsOk  = false;
+                        runsWhy = runsLockWhy;
+                    }
+                }
+
                 if (!audit::runLoad (runsPath, runsLog, runsExist, runsWhy))
                 {
                     runsOk = false;   // 读不出来就不追加：往坏文件后面接，只会让它更烂
@@ -632,13 +699,22 @@ int main (int argc, char **argv)
                     const bool      changed = audit::worthRecording (runsLog, re);
                     if (!inLoop || changed)
                     {
-                        // M56：新建文件时把头行的时区写上（老文件不改头 —— 追加式，不重写）
-                        const int headZone = curOffKnown ? curOff : audit::kZoneUnset;
-                        if (audit::runAppend (runsPath, re, runsExist, runsWhy, writeV2,
-                                              headZone, myTag, writeVer))
-                            runsLog.entries.push_back (re);   // 内存里补上，好算连续
+                        // M63：没拿到锁就不写。序号是根据「我读到的那份」算的，
+                        // 而那份可能已经被别人改过了 —— 这时候写下去就是重号。
+                        if (!runsLocked)
+                        {
+                            runsRecorded = false;
+                        }
                         else
-                            runsOk = false;
+                        {
+                            // M56：新建文件时把头行的时区写上（老文件不改头 —— 追加式，不重写）
+                            const int headZone = curOffKnown ? curOff : audit::kZoneUnset;
+                            if (audit::runAppend (runsPath, re, runsExist, runsWhy, writeV2,
+                                                  headZone, myTag, writeVer))
+                                runsLog.entries.push_back (re);   // 内存里补上，好算连续
+                            else
+                                runsOk = false;
+                        }
                     }
                     else
                     {
@@ -659,14 +735,25 @@ int main (int argc, char **argv)
                 say.speak = audit::Speak::Full;
                 say.why   = "历史没写进去 —— 这次没记上，趋势从此算不准";
             }
+            else if (!runsLocked && !runsPath.empty ())
+            {
+                // M63：没记上的另一种原因 —— 不是写不进去，是根本不归我写。
+                // 这也要出声：人第二天看不到这一趟，得知道是「撞车了」还是「程序坏了」。
+                say.speak = audit::Speak::Full;
+                say.why   = "历史这次没记 —— " + runsLockWhy;
+            }
 
             if (watchSec > 0 || quiet)
             {
                 // M49：记没记要写在运行日志里 —— 沉默档不打报告，
                 // 「历史为什么没长」只有这一行说得出来。
-                const char *rec = runsPath.empty ()     ? ""
-                                  : runsRecorded        ? ""
-                                                        : "（历史没记：跟最后一条一样）";
+                // M63：三种「没记」要说三句不同的话，混成一句等于没说。
+                const char *rec = runsPath.empty ()  ? ""
+                                  : runsRecorded     ? ""
+                                  : runsOk && !runsLocked
+                                        ? (runsBusy ? "（历史没记：另一个人在写）"
+                                                    : "（历史没记：加不上锁）")
+                                        : "（历史没记：跟最后一条一样）";
                 if (watchSec > 0)
                     std::fprintf (stderr, "[watch] 第 %ld 趟：%s —— %s%s\n", round,
                                   audit::speakName (say.speak), say.why.c_str (), rec);
@@ -768,6 +855,14 @@ int main (int argc, char **argv)
                         std::printf ("--- 连着看 ---\n历史没写进去：%s\n"
                                      "  （这次照样出结论；但趋势少了一次，下次算出来会偏）\n",
                                      runsWhy.c_str ());
+                    }
+                    else if (!runsLocked)
+                    {
+                        // M63：没写进去 ≠ 这次不记。必须分开说 ——
+                        // 「写不进去」要人去修盘，「别人在写」下次跑就好了。
+                        std::printf ("--- 连着看 ---\n这次没记：%s\n"
+                                     "  （下面比的是「上一次成功记下的那一趟」，不含这次）\n",
+                                     runsLockWhy.c_str ());
                     }
                     else if (runsLog.entries.size () <= 1)
                     {
