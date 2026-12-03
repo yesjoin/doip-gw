@@ -28,6 +28,7 @@
 #include "CheckpointBaseline.h"   // pad
 #include "DenyLedger.h"           // parseDec
 #include "RunDup.h"               // M65：序号重号 / 回退 / 缺号分开判
+#include "RunRotate.h"            // M66：主文件满了往哪滚
 #include "Sha256.h"
 
 namespace doip
@@ -479,7 +480,8 @@ inline bool parseHead (const std::string &line, bool &v2, bool &zoneKnown, int &
 //   R ...
 //   R ...
 // 头行之后全是 R 行；头行本身不带校验（它只有一个固定字符串，改一眼就看得见）。
-inline bool runParse (const std::string &text, RunLog &out, std::string &why)
+inline bool runParse (const std::string &text, RunLog &out, std::string &why,
+                      std::size_t keep = kRunKeep)
 {
     out = RunLog ();
     why.clear ();
@@ -548,17 +550,20 @@ inline bool runParse (const std::string &text, RunLog &out, std::string &why)
     }
 
     out.fileCount = all.size ();
-    if (all.size () > kRunKeep)
+    // M66：读归档链时要先把整段拿全（否则拼接会丢中间段），
+    // 由 runLoadChain 在合并之后统一截一次。默认仍是 64。
+    if (keep != 0 && all.size () > keep)
     {
         out.truncated = true;
-        all.erase (all.begin (), all.end () - static_cast<long> (kRunKeep));
+        all.erase (all.begin (), all.end () - static_cast<long> (keep));
     }
     out.entries = std::move (all);
     return true;
 }
 
 // 文件不存在 = 还没有历史（第一次跑），不算错。
-inline bool runLoad (const std::string &path, RunLog &out, bool &exists, std::string &why)
+inline bool runLoad (const std::string &path, RunLog &out, bool &exists, std::string &why,
+                     std::size_t keep = kRunKeep)
 {
     out    = RunLog ();
     exists = false;
@@ -575,7 +580,226 @@ inline bool runLoad (const std::string &path, RunLog &out, bool &exists, std::st
     std::size_t n = 0;
     while ((n = std::fread (buf, 1, sizeof buf, f)) > 0) text.append (buf, n);
     std::fclose (f);
-    return runParse (text, out, why);
+    return runParse (text, out, why, keep);
+}
+
+// ---- M66：归档与「按归档链读」 ----
+
+inline bool runFileExists (const std::string &p)
+{
+    std::FILE *f = std::fopen (p.c_str (), "rb");
+    if (f == nullptr) return false;
+    std::fclose (f);
+    return true;
+}
+
+// 读一份历史，**不截断**（keep=0），好把各段完整拼起来。
+// 读的是归档，坏了就丢那一份并计数 —— 不能因为最旧的一份坏了，把主文件也判死。
+inline bool runLoadChain (const std::string &path, RunLog &out, bool &exists, std::string &why,
+                          std::size_t *archivesRead = nullptr, std::size_t maxArch = 8)
+{
+    out = RunLog ();
+    why.clear ();
+    if (archivesRead) *archivesRead = 0;
+
+    RunLog      main;
+    bool        mainExists = false;
+    std::string mainWhy;
+    if (!runLoad (path, main, mainExists, mainWhy))   // 主文件坏了：不猜，直接报
+    {
+        why = mainWhy;
+        return false;
+    }
+
+    std::vector<RunEntry> all;
+    std::size_t           bad = 0, fc = 0, arch = 0;
+
+    // 归档从最旧到最新（.N … .1），再接主文件 —— 行序就是时间序
+    for (std::size_t n = maxArch; n-- > 0;)
+    {
+        const std::size_t  level = n + 1;
+        const std::string  ap    = runrotate::archivePath (path, level);
+        if (!runFileExists (ap)) continue;
+
+        RunLog      a;
+        bool        ae = false;
+        std::string aw;
+        if (!runLoad (ap, a, ae, aw, 0))
+        {
+            ++bad;   // 归档坏了只丢这一份
+            continue;
+        }
+        all.insert (all.end (), a.entries.begin (), a.entries.end ());
+        bad += a.badLines;
+        fc  += a.fileCount;
+        ++arch;
+    }
+
+    all.insert (all.end (), main.entries.begin (), main.entries.end ());
+    bad += main.badLines;
+    fc  += main.fileCount;
+
+    exists = mainExists || arch > 0;
+    if (!exists)
+    {
+        // 第一趟：主文件没有、归档也没有。这不是错，是「还没有历史」。
+        // ★ 这一条是 M66 踩过的坑：把「all 为空」一律当成读坏了，
+        //   结果第一趟巡检直接不写了，历史文件永远建不起来。
+        out = main;
+        if (archivesRead) *archivesRead = 0;
+        return true;
+    }
+    if (all.empty ())
+    {
+        why = "历史文件里一行可读的巡检都没有";
+        return false;
+    }
+
+    // 序号三种病在**拼完之后**重算：切点两侧本来是 +1 的关系，
+    // 单看某一份都正常，接起来才知道连不连得上。
+    std::size_t rGap = 0, rDup = 0, rBack = 0;
+    {
+        std::vector<std::uint32_t> seqs;
+        seqs.reserve (all.size ());
+        for (const RunEntry &e : all) seqs.push_back (e.seq);
+        const rundup::Report rr = rundup::scan (seqs);
+        rGap  = rr.gaps;
+        rDup  = rr.dups;
+        rBack = rr.backs;
+    }
+
+    out           = main;   // 头行信息（时区 / 指纹 / 版本）以主文件为准
+    out.missing   = rGap;
+    out.dupSeq    = rDup;
+    out.backSeq   = rBack;
+    out.fileCount = fc;
+    out.badLines  = bad;
+    out.truncated = false;
+    if (all.size () > kRunKeep)
+    {
+        out.truncated = true;
+        all.erase (all.begin (), all.end () - static_cast<long> (kRunKeep));
+    }
+    out.entries = std::move (all);
+    if (archivesRead) *archivesRead = arch;
+    return true;
+}
+
+// 写一整份文本：先写临时文件，再 rename —— 半截文件比没有更坏
+inline bool runWriteAtomic (const std::string &path, const std::string &text, std::string &why)
+{
+    const std::string tmp = path + ".rot.tmp";
+    std::FILE        *f   = std::fopen (tmp.c_str (), "wb");
+    if (f == nullptr)
+    {
+        why = "归档写不出去（打不开 " + tmp + "）";
+        return false;
+    }
+    const bool ok = std::fwrite (text.data (), 1, text.size (), f) == text.size () &&
+                    std::fflush (f) == 0;
+    std::fclose (f);
+    if (!ok)
+    {
+        std::remove (tmp.c_str ());
+        why = "归档写失败（" + tmp + "）";
+        return false;
+    }
+    if (std::rename (tmp.c_str (), path.c_str ()) != 0)
+    {
+        std::remove (tmp.c_str ());
+        why = "归档改名失败（" + path + "）";
+        return false;
+    }
+    return true;
+}
+
+// 主文件满了就滚：前面一半挪到 <runs>.1，更旧的依次往后。
+// ★ 调用方必须持着历史那把锁（M63/M64）—— 这是重写文件，不是追加。
+// ★ rotated 说的是「真滚了没有」：没满、keep=0、没文件都是「成功但没滚」。
+//   调用方要按这个说话（M66 的坑：把「没滚」也算成滚了，报告就会天天说
+//   「顺手挪了」，而文件根本没动）。
+inline bool runRotate (const std::string &path, std::size_t keep, std::size_t maxArch,
+                       std::string &why, bool &rotated)
+{
+    why.clear ();
+    rotated = false;
+    if (keep == 0) return true;
+
+    std::FILE *f = std::fopen (path.c_str (), "rb");
+    if (f == nullptr) return true;   // 没有文件 = 没得滚
+    std::string text;
+    char        buf[4096];
+    std::size_t n = 0;
+    while ((n = std::fread (buf, 1, sizeof buf, f)) > 0) text.append (buf, n);
+    std::fclose (f);
+
+    // 切行（与 runParse 同一套切法）
+    std::vector<std::string> lines;
+    std::size_t              pos = 0;
+    while (pos <= text.size ())
+    {
+        std::size_t e = text.find ('\n', pos);
+        if (e == std::string::npos) e = text.size ();
+        std::string ln = text.substr (pos, e - pos);
+        if (!ln.empty () && ln.back () == '\r') ln.pop_back ();
+        if (!ln.empty ()) lines.push_back (ln);
+        if (e == text.size ()) break;
+        pos = e + 1;
+    }
+    if (lines.empty ()) return true;
+
+    std::size_t headEnd = 0;
+    std::string head;
+    if (lines[0].compare (0, 8, "DOIPRUNS") == 0)
+    {
+        head    = lines[0];
+        headEnd = 1;
+    }
+
+    std::vector<std::string> body (lines.begin () + static_cast<long> (headEnd), lines.end ());
+    std::size_t              rcount = 0;
+    for (const std::string &l : body)
+        if (l.size () >= 2 && l[0] == 'R' && l[1] == ' ') ++rcount;
+
+    const runrotate::Cut cut = runrotate::decide (rcount, keep);
+    if (!cut.rotate) return true;
+
+    // 切点：数够 cut.keepFrom 条 R 行之后的那个位置。
+    // 坏行跟着前一段走（它们本来就在那个时间位置上）。
+    std::size_t idx = 0, seen = 0;
+    while (idx < body.size () && seen < cut.keepFrom)
+    {
+        if (body[idx].size () >= 2 && body[idx][0] == 'R' && body[idx][1] == ' ') ++seen;
+        ++idx;
+    }
+
+    // 滚动：.maxArch 丢，.maxArch-1 → .maxArch，…，.1 → .2
+    for (std::size_t level = maxArch; level >= 2; --level)
+    {
+        const std::string from = runrotate::archivePath (path, level - 1);
+        const std::string to   = runrotate::archivePath (path, level);
+        if (!runFileExists (from)) continue;
+        if (level == maxArch) std::remove (to.c_str ());   // 最旧的那份让位
+        std::rename (from.c_str (), to.c_str ());
+    }
+
+    // 写 .1：头行 + 前面那一段
+    {
+        std::string t;
+        if (!head.empty ()) t += head + "\n";
+        for (std::size_t i = 0; i < idx; ++i) t += body[i] + "\n";
+        if (!runWriteAtomic (runrotate::archivePath (path, 1), t, why)) return false;
+    }
+
+    // 主文件：头行 + 留下的那一段
+    {
+        std::string t;
+        if (!head.empty ()) t += head + "\n";
+        for (std::size_t i = idx; i < body.size (); ++i) t += body[i] + "\n";
+        if (!runWriteAtomic (path, t, why)) return false;
+    }
+    rotated = true;   // 两份都写下去了，才算真滚过
+    return true;
 }
 
 inline bool runNextSeq (const RunLog &log, std::uint32_t &next)

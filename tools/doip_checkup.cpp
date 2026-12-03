@@ -103,6 +103,8 @@ void usage (const char *me)
         "                      带符号是小时（+8 / -5 / +5:30），不带符号是秒（28800）。\n"
         "                      给了就以你为准，并且明说它和历史头行一致不一致。\n"
         "      --lock-wait 毫秒（M63 叫 --runs-wait）：加锁等多久。默认 2000。\n"
+        "      --runs-keep 条数：历史主文件留多少条，超了就把前一半挪到 <--runs>.1。\n"
+        "                    默认 500；0 = 不归档（只增不减）。读的时候按 .N … .1 → 主文件接起来。\n"
         "                    ★ 为什么要锁：追加一行是「读最后一条 → 算序号 → 写」，\n"
         "                      两个人同时跑会写出同一个序号。锁是 <文件>.lock。\n"
         "                    ★ M64：--save 便条也锁。一趟要写两份记录时，两把锁\n"
@@ -414,6 +416,9 @@ int main (int argc, char **argv)
     //      --runs-wait 继续有效（M63 的写法不用改）。
     int  lockWaitMs = 2000;
     bool lockWaitGiven = false;
+    // M66：主文件留多少条（超了滚一半到 <runs>.1）。0 = 不归档。
+    std::size_t runsKeep      = 500;
+    bool        runsKeepGiven = false;
     // M61：本机指纹。算不出来就是空串 —— 那就什么都不带、什么都不比。
     const std::string myTag = doip::machine::tag ();
 
@@ -467,6 +472,20 @@ int main (int argc, char **argv)
             }
             lockWaitMs = static_cast<int> (v);
             lockWaitGiven = true;
+        }
+        else if (std::strcmp (a, "--runs-keep") == 0 && i + 1 < argc)
+        {
+            // M66：主文件留多少条。超过就滚一半到 <runs>.1。
+            // 0 = 不归档（有人就想让文件只增不减）；上限 100000 免得一次滚出天量 IO。
+            char      *end = nullptr;
+            const long v   = std::strtol (argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0' || v < 0 || v > 100000)
+            {
+                std::fprintf (stderr, "--runs-keep 要一个 0..100000 的条数（0 = 不归档）\n");
+                return 2;
+            }
+            runsKeep      = static_cast<std::size_t> (v);
+            runsKeepGiven = true;
         }
         else if (std::strcmp (a, "--watch") == 0 && i + 1 < argc)
         {
@@ -533,6 +552,15 @@ int main (int argc, char **argv)
         std::fprintf (stderr,
                       "--lock-wait（同 --runs-wait）只跟 --runs / --save 一起用：\n"
                       "  它说的是「写文件前等锁多久」，没有要写的文件就没有锁要等。\n");
+        return 2;
+    }
+
+    // M66：--runs-keep 说的是「历史这份文件留多长」，没给 --runs 就没有文件可滚。
+    if (runsKeepGiven && runsPath.empty ())
+    {
+        std::fprintf (stderr,
+                      "--runs-keep 只跟 --runs 一起用：它说的是「历史文件留多少条」，\n"
+                      "  没有历史文件就没有东西要滚。\n");
         return 2;
     }
 
@@ -686,6 +714,11 @@ int main (int argc, char **argv)
             // M63/M64：锁已经在上面对拿过了，这里只问「是不是轮到写历史」。
             const bool    runsLocked = rec.writeRuns;
             std::string   runsWhy;
+            // M66：归档的结果。失败不影响这次记录（已经写进去了），但要说 ——
+            // 不说的话，人只会看到文件一直在长，不知道为什么「说好的归档」没发生。
+            std::string   runsRotateWhy;
+            std::size_t   rotateCount = 0;
+            std::size_t   archRead    = 0;   // M66：读链时接上了几份归档
             audit::RunLog runsLog;
             audit::RecordAgree recCheck;   // M48：两份记录的自洽校验（没有第二份就保持空）
             // M56：这份历史的「几点」该按哪个时区说 —— 头行记了就按它，没记就按本机现在这个。
@@ -708,7 +741,8 @@ int main (int argc, char **argv)
                     runsWhy = runsLock.why;
                 }
 
-                if (!audit::runLoad (runsPath, runsLog, runsExist, runsWhy))
+                // M66：读的是「归档链」—— .N … .1 再接主文件，行序就是时间序。
+                if (!audit::runLoadChain (runsPath, runsLog, runsExist, runsWhy, &archRead))
                 {
                     runsOk = false;   // 读不出来就不追加：往坏文件后面接，只会让它更烂
                 }
@@ -773,7 +807,20 @@ int main (int argc, char **argv)
                             const int headZone = curOffKnown ? curOff : audit::kZoneUnset;
                             if (audit::runAppend (runsPath, re, runsExist, runsWhy, writeV2,
                                                   headZone, myTag, writeVer))
+                            {
                                 runsLog.entries.push_back (re);   // 内存里补上，好算连续
+                                // M66：写成功了才谈归档 —— 文件满了就滚一半。
+                                // 必须在这里做（还holding 历史那把锁）：归档是重写文件，不是追加。
+                                if (runsKeep > 0)
+                                {
+                                    std::string rw;
+                                    bool        rolled = false;
+                                    if (!audit::runRotate (runsPath, runsKeep, 3, rw, rolled))
+                                        runsRotateWhy = rw;
+                                    else if (rolled)
+                                        ++rotateCount;
+                                }
+                            }
                             else
                                 runsOk = false;
                         }
@@ -1091,6 +1138,21 @@ int main (int argc, char **argv)
                         else
                             std::printf ("--- 连着看（历史 %zu 次巡检）---\n",
                                          runsLog.entries.size ());
+
+                        // M66：这份历史是几份文件接起来的 —— 说清楚，
+                        // 免得人以为「怎么多出个 .1 文件」或者「连续 40 次」是骗人的。
+                        if (archRead > 0)
+                            std::printf ("  （这份历史由 %zu 份归档 + 主文件接起来；"
+                                         "行序和序号都是连续的）\n",
+                                         archRead);
+                        if (rotateCount > 0)
+                            std::printf ("  （这一趟顺手把前面几条挪进了 %s.1：主文件到上限了。"
+                                         "「连续几次」照数，不受影响）\n",
+                                         runsPath.c_str ());
+                        if (!runsRotateWhy.empty ())
+                            std::printf ("  ★ 归档没做成：%s（这次记录已经在文件里了；"
+                                         "文件会继续变长，不影响结论）\n",
+                                         runsRotateWhy.c_str ());
 
                         // 按名字排，结果可复现（跟 M43 排序同一个理由）
                         std::vector<std::string> names;
