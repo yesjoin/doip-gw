@@ -27,6 +27,7 @@
 #include <vector>
 #include "CheckpointBaseline.h"   // pad
 #include "DenyLedger.h"           // parseDec
+#include "RunDup.h"               // M65：序号重号 / 回退 / 缺号分开判
 #include "Sha256.h"
 
 namespace doip
@@ -124,7 +125,12 @@ struct RunLog
 {
     std::vector<RunEntry> entries;        // 旧的在前，新的在后
     std::size_t           badLines  = 0;  // 读不出来的行数（只丢那一行）
-    std::size_t           missing   = 0;  // 序号缺号数（有人删过行）
+    std::size_t           missing   = 0;  // 序号跳号数（有人删过行）
+    // M65：序号出事的另外两种，和「缺号」分开记 —— 三种病三种治法。
+    //   dupSeq  ：同一个序号写了两遍（写的时候没有锁，见 RunDup.h）
+    //   backSeq ：序号往回走（文件被覆盖/拼接，比重复更乱）
+    std::size_t           dupSeq    = 0;
+    std::size_t           backSeq   = 0;
     std::size_t           fileCount = 0;  // 文件里一共有几行（含被截掉的）
     bool                  truncated = false;
     bool                  v2        = false;   // 这份历史带不带墙钟（M53）
@@ -528,10 +534,18 @@ inline bool runParse (const std::string &text, RunLog &out, std::string &why)
         return false;
     }
 
-    // 序号必须严格递增（缺号 = 有人删过行）
-    for (std::size_t i = 1; i < all.size (); ++i)
-        if (all[i].seq <= all[i - 1].seq) ++out.missing;
-        else if (all[i].seq != all[i - 1].seq + 1) ++out.missing;
+    // 序号出没出过事：缺号 / 重号 / 回退，三种分开数（M65）。
+    // 以前这里把 `<=` 全算成「缺号」，于是「同一趟被记了两遍」会被说成
+    // 「有人删过行」—— 人会去一个空的地方找那一行。
+    {
+        std::vector<std::uint32_t> seqs;
+        seqs.reserve (all.size ());
+        for (const RunEntry &e : all) seqs.push_back (e.seq);
+        const rundup::Report rr = rundup::scan (seqs);
+        out.missing = rr.gaps;
+        out.dupSeq  = rr.dups;
+        out.backSeq = rr.backs;
+    }
 
     out.fileCount = all.size ();
     if (all.size () > kRunKeep)
@@ -567,7 +581,14 @@ inline bool runLoad (const std::string &path, RunLog &out, bool &exists, std::st
 inline bool runNextSeq (const RunLog &log, std::uint32_t &next)
 {
     if (log.entries.empty ()) { next = 1; return true; }
-    next = log.entries.back ().seq + 1;
+    // M65：取**整段里最大的**，不是「最后一条 + 1」。
+    // 这份历史可能是被拼接/覆盖过的（序号回退），末尾那条不一定是最大的那条；
+    // 按末尾算会算出「旧的号」再写一遍，等于接着制造重号。
+    // 修不了过去，至少别再往里灌。
+    std::uint32_t mx = 0;
+    for (const RunEntry &e : log.entries)
+        if (e.seq > mx) mx = e.seq;
+    next = mx + 1;
     return true;
 }
 
@@ -676,6 +697,8 @@ inline RunLog lastMachineSegment (const RunLog &log)
     RunLog out;
     out.badLines     = log.badLines;
     out.missing      = log.missing;
+    out.dupSeq       = log.dupSeq;
+    out.backSeq      = log.backSeq;
     out.fileCount    = log.fileCount;
     out.truncated    = log.truncated;
     out.v2           = log.v2;
