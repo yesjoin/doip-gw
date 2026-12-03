@@ -51,6 +51,7 @@
 #include "ZoneDrift.h"
 #include "MachineTag.h"
 #include "RunLock.h"
+#include "RecSet.h"
 
 using namespace doip;
 
@@ -100,9 +101,12 @@ void usage (const char *me)
         "                    ★ 只在「老文件、又在别的时区打开」时才需要人说话：\n"
         "                      带符号是小时（+8 / -5 / +5:30），不带符号是秒（28800）。\n"
         "                      给了就以你为准，并且明说它和历史头行一致不一致。\n"
-        "      --runs-wait 毫秒（M63）：加锁等多久。默认 2000。\n"
+        "      --lock-wait 毫秒（M63 叫 --runs-wait）：加锁等多久。默认 2000。\n"
         "                    ★ 为什么要锁：追加一行是「读最后一条 → 算序号 → 写」，\n"
-        "                      两个人同时跑会写出同一个序号。锁是 <--runs>.lock。\n"
+        "                      两个人同时跑会写出同一个序号。锁是 <文件>.lock。\n"
+        "                    ★ M64：--save 便条也锁。一趟要写两份记录时，两把锁\n"
+        "                      **一起拿**：有一份拿不到，两份都不写 —— 只写一半会让\n"
+        "                      便条和历史指不上同一趟，M48 会报一个我们自己造的假矛盾。\n"
         "                    ★ 等不到就**不记**，报告照出，并且明说这次为什么没记。\n"
         "                      0 = 不等，只试一次（脚本里要立刻给结论就用这个）。\n",
         me);
@@ -306,6 +310,10 @@ struct PrintOpts
     audit::Snapshot before;
     bool        beforeOk = true;
     std::string beforeWhy;
+    // M64：这一趟没记上，所以连基线都没读 —— 不能说成「没有上次的基线」
+    // （那样人以为自己第一次跑，其实只是撞上了另一趟巡检）。
+    bool        beforeSkipped = false;
+    std::string skipWhy;
 };
 
 // 按 speak 决定打多少。Full 分支必须与 M41 的输出**逐字相同** —— 老脚本与老断言都靠它。
@@ -338,7 +346,12 @@ void printOutcome (const Outcome &o, const PrintOpts &p, audit::Speak speak)
     //   退出码回答的是"这批材料能不能下结论"，跟"上次记了什么"是两个问题。
     if (!p.baselinePath.empty ())
     {
-        if (!p.hasBefore || !p.beforeOk)
+        if (p.beforeSkipped && !p.hasBefore)
+            std::printf ("--- 对比上次 ---\n这一趟没跟上次比：%s\n"
+                         "  （没记上的趟不读基线 —— 读到别人正在写的那份，只能拿它瞎比。"
+                         "这次只说现在什么状态）\n",
+                         p.skipWhy.c_str ());
+        else if (!p.hasBefore || !p.beforeOk)
             std::printf ("--- 对比上次 ---\n基线读不出来（%s）：%s\n"
                          "  （基线只是便条，坏了不影响这次巡检的结论）\n",
                          p.baselinePath.c_str (),
@@ -396,10 +409,24 @@ int main (int argc, char **argv)
     int  tzArgSec  = audit::kZoneUnset;
     // M63：写历史前先拿锁，等这么久（毫秒）。默认 2 秒 ——
     // 撞上的通常只是另一趟巡检正在写，等一下就过去了。
-    int  runsWaitMs = 2000;
-    bool runsWaitGiven = false;
+    // M64：同一把等的尺度也用在便条上，所以通用名是 --lock-wait，
+    //      --runs-wait 继续有效（M63 的写法不用改）。
+    int  lockWaitMs = 2000;
+    bool lockWaitGiven = false;
     // M61：本机指纹。算不出来就是空串 —— 那就什么都不带、什么都不比。
     const std::string myTag = doip::machine::tag ();
+
+    // M63/M64：拿一把锁，话术顺手放进 lk.why。
+    // hard 只有 Got::failed（打不开/权限/路径是目录）才为真 ——
+    // 那和「写不进去」是同一类事（要人去看），busy 才是「等一会儿」。
+    auto takeLock = [&] (doip::runlock::Lock &lk, const std::string &path, bool &hard) -> bool
+    {
+        const doip::runlock::Got g = doip::runlock::acquire (lk, path + ".lock", lockWaitMs, lk.why);
+        hard = (g == doip::runlock::Got::failed);
+        if (g != doip::runlock::Got::ok)
+            lk.why = doip::runlock::lockWords (g, path + ".lock", lockWaitMs);
+        return g == doip::runlock::Got::ok;
+    };
 
     for (int i = 1; i < argc; ++i)
     {
@@ -424,19 +451,21 @@ int main (int argc, char **argv)
                 return 2;
             }
         }
-        else if (std::strcmp (a, "--runs-wait") == 0 && i + 1 < argc)
+        else if (std::strcmp (a, "--runs-wait") == 0 || std::strcmp (a, "--lock-wait") == 0)
         {
             // M63：等锁的上限。0 是合法值（只试一次），负数不是。
             // 上限 60 秒：再长就是在替人做「要不要一直等」的决定，那是 cron 该管的事。
+            // M64：两个名字同一个东西 —— --runs-wait 是 M63 的叫法（当时只锁历史），
+            //       现在便条也锁，所以通用名叫 --lock-wait；老的写法继续有效。
             char      *end = nullptr;
             const long v   = std::strtol (argv[++i], &end, 10);
             if (end == argv[i] || *end != '\0' || v < 0 || v > 60000)
             {
-                std::fprintf (stderr, "--runs-wait 要一个 0..60000 的毫秒数（0 = 不等）\n");
+                std::fprintf (stderr, "--lock-wait（同 --runs-wait）要一个 0..60000 的毫秒数（0 = 不等）\n");
                 return 2;
             }
-            runsWaitMs = static_cast<int> (v);
-            runsWaitGiven = true;
+            lockWaitMs = static_cast<int> (v);
+            lockWaitGiven = true;
         }
         else if (std::strcmp (a, "--watch") == 0 && i + 1 < argc)
         {
@@ -496,12 +525,13 @@ int main (int argc, char **argv)
     }
 
     // M63：--runs-wait 也一样 —— 它是「等锁多久」，没有要写的文件就没锁可等。
+    // M64：能等的文件从「只有历史」变成「历史或便条」，所以两个都没给才拒。
     // 静默接受一个什么都没做的参数，比拒绝更坏：人以为它生效了。
-    if (runsWaitGiven && runsPath.empty ())
+    if (lockWaitGiven && runsPath.empty () && savePath.empty ())
     {
         std::fprintf (stderr,
-                      "--runs-wait 只跟 --runs 一起用：它说的是「写历史前等锁多久」，\n"
-                      "  没有历史就没有锁要等。\n");
+                      "--lock-wait（同 --runs-wait）只跟 --runs / --save 一起用：\n"
+                      "  它说的是「写文件前等锁多久」，没有要写的文件就没有锁要等。\n");
         return 2;
     }
 
@@ -542,15 +572,11 @@ int main (int argc, char **argv)
             return 2;
         }
 
-        // 上次的车队便条只读一次
+        // 上次的车队便条：M64 起改成锁内读（见循环开头）
         audit::FleetCheckpoint before;
         bool                    hasBefore = false, beforeOk = false;
+        bool                    beforeSkipped = false;   // M64：这一趟没比（没锁到，不读）
         std::string             beforeWhy;
-        if (!baselinePath.empty ())
-        {
-            hasBefore = audit::fleetCheckLoad (baselinePath, before, beforeWhy);
-            beforeOk  = hasBefore;
-        }
 
         std::signal (SIGINT, onStop);
         std::signal (SIGTERM, onStop);
@@ -562,6 +588,50 @@ int main (int argc, char **argv)
 
         for (long round = 1; !g_stop; ++round)
         {
+            // ---- M64：一趟要落两份（便条 + 历史），两把锁一起拿 ----
+            // 锁必须盖住「读便条 → 算变化 → 写便条 → 写历史」整段：
+            //   只锁写的话，两个人会读到同一份旧便条，然后把同一件坏消息各报一遍
+            //   （第二个人还会把它再写一遍，于是中间那一趟永远消失）。
+            // 顺序固定「先历史、后便条」：所有进程都这个顺序，就不会互相等死。
+            doip::runlock::Lock runsLock, saveLock;
+            bool                gotRuns = true, gotSave = true, runsHard = false, saveHard = false;
+            if (!runsPath.empty ()) gotRuns = takeLock (runsLock, runsPath, runsHard);
+            if (!savePath.empty ()) gotSave = takeLock (saveLock, savePath, saveHard);
+            const doip::recset::Plan rec =
+                doip::recset::plan (!runsPath.empty (), gotRuns, !savePath.empty (), gotSave);
+
+            // 没记上时该怎么说：先说是哪一份没拿到（锁的原因），再说代价。
+            // 少一份就说「两份都不记」只有在**确实要写两份**时才成立 ——
+            // 只给 --runs 的时候说「便条也不写」，是一句假话。
+            auto recWords = [&] () -> std::string
+            {
+                std::string w;
+                if (rec.missing == doip::recset::Missing::both)
+                    w = runsLock.why + "；" + saveLock.why;
+                else if (rec.missing == doip::recset::Missing::runs)
+                    w = runsLock.why;
+                else
+                    w = saveLock.why;
+                if (!runsPath.empty () && !savePath.empty ())
+                    w += "。这一趟两份都不记 —— 写一份会让便条和历史指不上同一趟";
+                else
+                    w += "。这一趟没记上";
+                return w;
+            };
+
+            // 没锁到就不读便条：读到的是别人正在写的那一份，只能拿它瞎比。
+            // 这一趟老实说「没比」，比「拿半份去猜」诚实。
+            if (!hasBefore && !baselinePath.empty ())
+            {
+                if (!rec.all)
+                    beforeSkipped = true;
+                else
+                {
+                    hasBefore = audit::fleetCheckLoad (baselinePath, before, beforeWhy);
+                    beforeOk  = hasBefore;
+                }
+            }
+
             // 逐台跑：一台读不出来不拖累其他台（跟"逐层不早退"是同一个道理）
             std::vector<audit::FleetEntry> entries;
             audit::FleetCheckpoint        now;
@@ -593,23 +663,29 @@ int main (int argc, char **argv)
             const audit::FleetSummary fs = audit::fleetSummarize (entries);
 
             // ★ 先写便条，再决定说多少（"便条没写出去"本身就是必须出声的理由）
+            // M64：写不写由 rec 决定 —— 只拿到一半锁时两份都不写（见 RecSet.h）。
             bool        savedOk = true;
             std::string saveWhy;
-            if (!savePath.empty ()) savedOk = audit::fleetCheckSave (savePath, now, saveWhy);
+            if (!savePath.empty ())
+            {
+                if (!rec.writeSave)
+                {
+                    savedOk = false;
+                    saveWhy = recWords ();
+                }
+                else
+                    savedOk = audit::fleetCheckSave (savePath, now, saveWhy);
+            }
 
             // ---- 历史（M45）：一次巡检追加一行 ----
             // 历史写不进去也强制全说，理由跟便条一样：这次没记上，趋势从此算不准。
             bool          runsOk    = true;
             bool          runsExist = false;
             bool          runsRecorded = true;   // M49：这次有没有真记一条
-            // M63：没拿到锁就不写。runsBusy 用来区分「别人在写」和「加不上锁」——
-            // 这两种没记上，人要做的事完全不同（等一会儿 / 去看权限）。
-            bool          runsLocked = false;
-            bool          runsBusy   = false;
-            std::string   runsLockWhy;
+            // M63/M64：锁已经在上面对拿过了，这里只问「是不是轮到写历史」。
+            const bool    runsLocked = rec.writeRuns;
             std::string   runsWhy;
             audit::RunLog runsLog;
-            doip::runlock::Lock runsLock;   // 活到这段结束，析构时自动放
             audit::RecordAgree recCheck;   // M48：两份记录的自洽校验（没有第二份就保持空）
             // M56：这份历史的「几点」该按哪个时区说 —— 头行记了就按它，没记就按本机现在这个。
             // M57：人给了 --tz 就按人给的（人知道这份文件是从哪儿拷来的）。
@@ -619,31 +695,16 @@ int main (int argc, char **argv)
             int        zoneSrc     = 2;   // 0=头行 1=--tz 2=本机现在
             if (!runsPath.empty ())
             {
-                // ---- 先拿锁，再读（M63）----
-                // 必须在这个顺序上：锁要盖住「读最后一条 → 算序号 → 写」整段。
-                // 只锁「写」是不够的 —— 两个人可以先后读到同一个最后一条，
-                // 然后排队各写一行同一个序号，文件看起来完全正常。
-                //
-                // 拿不到也不放弃报告：照读（读不加锁最多读到半行，runLoad 本来
-                // 就把坏行只丢那一行），只是这次不写，并且明说。
-                const doip::runlock::Got got =
-                    doip::runlock::acquire (runsLock, runsPath + ".lock", runsWaitMs, runsLockWhy);
-                runsLocked = (got == doip::runlock::Got::ok);
-                runsBusy   = (got == doip::runlock::Got::busy);
-                if (!runsLocked)
+                // ★ failed 和 busy 不是一类事：
+                //   busy        = 有人在写，等一会儿再跑就好
+                //   failed      = 这个路径根本用不了（目录不存在 / 权限不对）
+                //                 —— 那和「历史写不进去」是同一个问题，归到那条去说，
+                //                 让「等一会儿就好了」别把它糊过去。
+                //   unsupported = 盘不支持锁，写还是能写，只是可能重号 → 只提醒，不改退出码。
+                if (runsHard)
                 {
-                    runsLockWhy = doip::runlock::lockWords (got, runsPath + ".lock", runsWaitMs);
-                    // ★ failed 和 busy 不是一类事：
-                    //   busy        = 有人在写，等一会儿再跑就好
-                    //   failed      = 这个路径根本用不了（目录不存在 / 权限不对）
-                    //                 —— 那和「历史写不进去」是同一个问题，归到那条去说，
-                    //                 让「等一会儿就好了」别把它糊过去。
-                    //   unsupported = 盘不支持锁，写还是能写，只是可能重号 → 归 busy 那类（只提醒，不改退出码）。
-                    if (got == doip::runlock::Got::failed)
-                    {
-                        runsOk  = false;
-                        runsWhy = runsLockWhy;
-                    }
+                    runsOk  = false;
+                    runsWhy = runsLock.why;
                 }
 
                 if (!audit::runLoad (runsPath, runsLog, runsExist, runsWhy))
@@ -739,8 +800,10 @@ int main (int argc, char **argv)
             {
                 // M63：没记上的另一种原因 —— 不是写不进去，是根本不归我写。
                 // 这也要出声：人第二天看不到这一趟，得知道是「撞车了」还是「程序坏了」。
+                // M64：也可能是为了跟便条对齐才没写历史（便条那把锁没拿到），
+                //       所以原因交给 recWords —— 它说清了「哪一份没拿到」和代价。
                 say.speak = audit::Speak::Full;
-                say.why   = "历史这次没记 —— " + runsLockWhy;
+                say.why   = "历史这次没记 —— " + recWords ();
             }
 
             if (watchSec > 0 || quiet)
@@ -748,18 +811,16 @@ int main (int argc, char **argv)
                 // M49：记没记要写在运行日志里 —— 沉默档不打报告，
                 // 「历史为什么没长」只有这一行说得出来。
                 // M63：三种「没记」要说三句不同的话，混成一句等于没说。
-                const char *rec = runsPath.empty ()  ? ""
-                                  : runsRecorded     ? ""
-                                  : runsOk && !runsLocked
-                                        ? (runsBusy ? "（历史没记：另一个人在写）"
-                                                    : "（历史没记：加不上锁）")
-                                        : "（历史没记：跟最后一条一样）";
+                const char *recWord = runsPath.empty () ? ""
+                                      : runsRecorded    ? ""
+                                      : runsLocked      ? "（历史没记：跟最后一条一样）"
+                                                        : "（历史没记：这一趟没记上）";
                 if (watchSec > 0)
                     std::fprintf (stderr, "[watch] 第 %ld 趟：%s —— %s%s\n", round,
-                                  audit::speakName (say.speak), say.why.c_str (), rec);
+                                  audit::speakName (say.speak), say.why.c_str (), recWord);
                 else
                     std::fprintf (stderr, "[quiet] %s：%s%s\n", audit::speakName (say.speak),
-                                  say.why.c_str (), rec);
+                                  say.why.c_str (), recWord);
             }
 
             if (say.speak != audit::Speak::Silence)
@@ -800,7 +861,14 @@ int main (int argc, char **argv)
 
                 if (!baselinePath.empty ())
                 {
-                    if (!hasBefore || !beforeOk)
+                    if (beforeSkipped && !hasBefore)
+                        // M64：这一趟没记上，所以连便条都没读。
+                        // 不能说成「没有上次的便条」—— 那样会让人以为是自己第一次跑。
+                        std::printf ("--- 对比上次 ---\n这一趟没跟上次比：%s\n"
+                                     "  （没记上的趟不读便条 —— 读到别人正在写的那份，只能拿它瞎比。"
+                                     "这次只说各台车现在什么状态）\n",
+                                     recWords ().c_str ());
+                    else if (!hasBefore || !beforeOk)
                         std::printf ("--- 对比上次 ---\n车队便条读不出来（%s）：%s\n"
                                      "  （便条只是便条，坏了不影响这次巡检的结论）\n",
                                      baselinePath.c_str (),
@@ -860,9 +928,11 @@ int main (int argc, char **argv)
                     {
                         // M63：没写进去 ≠ 这次不记。必须分开说 ——
                         // 「写不进去」要人去修盘，「别人在写」下次跑就好了。
+                        // M64：原因可能出在便条那把锁上（那样两份都不写），
+                        //       所以交给 recWords 说，它讲清是哪一份、以及代价。
                         std::printf ("--- 连着看 ---\n这次没记：%s\n"
                                      "  （下面比的是「上一次成功记下的那一趟」，不含这次）\n",
-                                     runsLockWhy.c_str ());
+                                     recWords ().c_str ());
                     }
                     else if (runsLog.entries.size () <= 1)
                     {
@@ -1175,17 +1245,59 @@ int main (int argc, char **argv)
     PrintOpts p;
     p.baselinePath = baselinePath;
     p.savePath     = savePath;
-    if (!baselinePath.empty ())
+
+    // ---- M64：单台这条线也要拿锁 ----
+    // 一次巡检写的是「快照」这一个文件（--save），它既是这次的记录、
+    // 又是下次的基线。两个人同时跑，会各自读到同一份旧快照、各写一份新的，
+    // 后写的赢 —— 中间那趟就没了。所以锁要盖住「读基线 → 跑 → 写快照」。
+    // 没拿到锁就不读基线（同车队那条道理：读到别人正在写的那份只能瞎比）。
+    // 单台这条线只锁一份（快照）。
+    // ★ failed（目录不存在 / 权限 / 路径是目录）不当「没拿到锁」：
+    //   那不是「有人在写」，跳过读基线等于把「上次」抹掉，报告会变成
+    //   「第一次跑」——一句假话。而且真去写也一定失败、snapshotSave 自己
+    //   会说清「写失败」。所以 failed 只记原因、照常往下走（写必失败，无害）。
+    auto lockSave = [] (doip::runlock::Lock &lk, const std::string &path, int wait,
+                        std::string &why) -> bool
     {
-        p.hasBefore = audit::snapshotLoad (baselinePath, p.before, p.beforeWhy);
-        p.beforeOk  = p.hasBefore;
-    }
+        const doip::runlock::Got g = doip::runlock::acquire (lk, path + ".lock", wait, why);
+        if (g == doip::runlock::Got::ok) return true;
+        why = doip::runlock::lockWords (g, path + ".lock", wait);
+        return g == doip::runlock::Got::failed;
+    };
 
     if (watchSec <= 0)
     {
         // ---- 单次模式（M41 的老行为；--quiet 时按判据决定说多少）----
+        doip::runlock::Lock saveLock;
+        bool                gotSave = true;
+        std::string         saveLockWhy;
+        if (!savePath.empty ()) gotSave = lockSave (saveLock, savePath, lockWaitMs, saveLockWhy);
+
+        if (!baselinePath.empty ())
+        {
+            if (!gotSave)
+            {
+                p.beforeSkipped = true;
+                p.skipWhy       = saveLockWhy;
+            }
+            else
+            {
+                p.hasBefore = audit::snapshotLoad (baselinePath, p.before, p.beforeWhy);
+                p.beforeOk  = p.hasBefore;
+            }
+        }
+
         const Outcome o = runOnce (c);
-        if (!savePath.empty ()) p.savedOk = audit::snapshotSave (savePath, o.snap, p.saveWhy);
+        if (!savePath.empty ())
+        {
+            if (!gotSave)
+            {
+                p.savedOk = false;
+                p.saveWhy = saveLockWhy;
+            }
+            else
+                p.savedOk = audit::snapshotSave (savePath, o.snap, p.saveWhy);
+        }
 
         audit::Speak speak = audit::Speak::Full;
         if (quiet)
@@ -1214,11 +1326,42 @@ int main (int argc, char **argv)
 
     for (long round = 1; !g_stop; ++round)
     {
+        // M64：每趟拿一次、写完就放 —— 不能整个进程占着，
+        // 不然 --watch 跑几小时，别人一整天都记不上。
+        doip::runlock::Lock saveLock;
+        bool                gotSave = true;
+        std::string         saveLockWhy;
+        if (!savePath.empty ()) gotSave = lockSave (saveLock, savePath, lockWaitMs, saveLockWhy);
+
+        if (!baselinePath.empty () && !p.hasBefore)
+        {
+            if (!gotSave)
+            {
+                p.beforeSkipped = true;
+                p.skipWhy       = saveLockWhy;
+            }
+            else
+            {
+                p.hasBefore     = audit::snapshotLoad (baselinePath, p.before, p.beforeWhy);
+                p.beforeOk      = p.hasBefore;
+                p.beforeSkipped = false;
+            }
+        }
+
         const Outcome o = runOnce (c);
 
         // ★ 先写便条，再决定说多少：因为"便条没写出去"本身就是必须出声的理由。
         bool savedOk = true;
-        if (!savePath.empty ()) savedOk = audit::snapshotSave (savePath, o.snap, p.saveWhy);
+        if (!savePath.empty ())
+        {
+            if (!gotSave)
+            {
+                savedOk   = false;
+                p.saveWhy = saveLockWhy;
+            }
+            else
+                savedOk = audit::snapshotSave (savePath, o.snap, p.saveWhy);
+        }
 
         PrintOpts q = p;
         q.savedOk   = savedOk;
