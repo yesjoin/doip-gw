@@ -180,7 +180,7 @@ echo "=== 段四：链上的历史照样查病（跨文件的缺号 / 重号都�
 R4="$TMP/r4.txt"; mkhist "$R4" 5 6 7 8; mkhist "$R4.1" 1 2 3 4
 $CK --fleet "$F2" --key "$KEY1" --runs "$R4" --runs-keep 100 > "$TMP/4a.out" 2>&1
 ckhas "$TMP/4a.out" "由 1 份归档" "一份归档 → 说一份"
-ckhas "$TMP/4a.out" "历史 9 次巡检" "★ .1 的 4 条 + 主文件的 4 条 + 这次 = 9"
+ckhas "$TMP/4a.out" "手上 9 次巡检" "★ .1 的 4 条 + 主文件的 4 条 + 这次 = 9（头行没记 DROPPED，只说手上）"
 cknot "$TMP/4a.out" "缺号" "接得整齐 → 不提缺号"
 cknot "$TMP/4a.out" "序号重了" "也不提重号"
 
@@ -196,7 +196,7 @@ ckhas "$TMP/4c.out" "缺号" "★ .1 末尾 0004、主文件开头 0006 → 缺�
 R4d="$TMP/r4d.txt"; mkhist "$R4d" 7 8 9; mkhist "$R4d.1" 4 5 6; mkhist "$R4d.2" 1 2 3
 $CK --fleet "$F2" --key "$KEY1" --runs "$R4d" --runs-keep 100 > "$TMP/4d.out" 2>&1
 ckhas "$TMP/4d.out" "由 2 份归档" "★ 两份归档 → 说两份"
-ckhas "$TMP/4d.out" "历史 10 次巡检" "9 条 + 这次 = 10，跨三个文件也数得对"
+ckhas "$TMP/4d.out" "手上 10 次巡检" "9 条 + 这次 = 10，跨三个文件也数得对"
 cknot "$TMP/4d.out" "缺号" "多级接得整齐 → 不提缺号"
 
 # 归档里有一行坏了：只丢那一行，其余照用（别整份作废）
@@ -213,7 +213,7 @@ open(p, 'w', encoding='utf-8').write('\n'.join(ls) + '\n')
 EOF
 $CK --fleet "$F2" --key "$KEY1" --runs "$R4e" --runs-keep 100 > "$TMP/4e.out" 2>&1
 ckhas "$TMP/4e.out" "行读不出来" "★ 归档里那一行坏了 → 说出来"
-ckhas "$TMP/4e.out" "历史 9 次巡检" "★ 只丢那一行，其余 8 条 + 这次照用"
+ckhas "$TMP/4e.out" "手上 9 次巡检" "★ 只丢那一行，其余 8 条 + 这次照用"
 
 # ============================================================================
 echo "=== 段五：--runs-keep 0 → 明说不归档，就一条都不挪 ==="

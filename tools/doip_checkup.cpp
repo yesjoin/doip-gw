@@ -105,6 +105,8 @@ void usage (const char *me)
         "      --lock-wait 毫秒（M63 叫 --runs-wait）：加锁等多久。默认 2000。\n"
         "      --runs-keep 条数：历史主文件留多少条，超了就把前一半挪到 <--runs>.1。\n"
         "                    默认 500；0 = 不归档（只增不减）。读的时候按 .N … .1 → 主文件接起来。\n"
+        "                    滚出去（最旧那一级被删）的次数记在头行 DROPPED= 里，\n"
+        "                    报告会说「一共几次」；没有这个字段就只能说「手上还有几次」。\n"
         "                    ★ 为什么要锁：追加一行是「读最后一条 → 算序号 → 写」，\n"
         "                      两个人同时跑会写出同一个序号。锁是 <文件>.lock。\n"
         "                    ★ M64：--save 便条也锁。一趟要写两份记录时，两把锁\n"
@@ -718,6 +720,7 @@ int main (int argc, char **argv)
             // 不说的话，人只会看到文件一直在长，不知道为什么「说好的归档」没发生。
             std::string   runsRotateWhy;
             std::size_t   rotateCount = 0;
+            std::size_t   rolledGone  = 0;   // M67：这一趟有几条从文件里退出去了
             std::size_t   archRead    = 0;   // M66：读链时接上了几份归档
             audit::RunLog runsLog;
             audit::RecordAgree recCheck;   // M48：两份记录的自洽校验（没有第二份就保持空）
@@ -815,10 +818,18 @@ int main (int argc, char **argv)
                                 {
                                     std::string rw;
                                     bool        rolled = false;
-                                    if (!audit::runRotate (runsPath, runsKeep, 3, rw, rolled))
+                                    std::size_t droppedTotal = 0;
+                                    if (!audit::runRotate (runsPath, runsKeep, 3, rw, rolled,
+                                                           &rolledGone, &droppedTotal))
                                         runsRotateWhy = rw;
                                     else if (rolled)
+                                    {
                                         ++rotateCount;
+                                        // M67：滚完之后，「滚出去多少」和「链上还有多少」
+                                        // 都变了 —— 报告要按新的说，不能按读的时候说。
+                                        runsLog.droppedKnown = true;
+                                        runsLog.dropped      = droppedTotal;
+                                    }
                                 }
                             }
                             else
@@ -1132,7 +1143,31 @@ int main (int argc, char **argv)
                             }
                         }
 
-                        if (runsLog.truncated)
+                        // M67：一共看过几次 —— 滚出去的那部分靠头行记着。
+                        // 三态分开说，不把「不知道」写成 0。
+                        // onChain = 读时链上 + 这次写的 - 这次滚出去的
+                        //（滚出去的那几条已经不在了，别算两遍）
+                        const std::size_t onChain = runsLog.fileCount +
+                                                    (runsRecorded ? 1u : 0u) - rolledGone;
+                        if (runsLog.droppedKnown && runsLog.dropped > 0)
+                        {
+                            std::printf ("--- 连着看（历史一共 %zu 次巡检；"
+                                         "其中 %zu 次已经滚出去，不在文件里）---\n",
+                                         doip::runtotal::grand (onChain, runsLog.dropped),
+                                         runsLog.dropped);
+                            if (runsLog.entries.size () < onChain)
+                                std::printf ("  （下面看最近 %zu 次）\n", runsLog.entries.size ());
+                        }
+                        else if (!runsLog.droppedKnown && archRead > 0)
+                        {
+                            // 滚过，但这份历史没记丢了多少 —— 只能说「手上还有多少」
+                            std::printf ("--- 连着看（手上 %zu 次巡检；"
+                                         "更早滚出去多少，这份历史没记）---\n",
+                                         onChain);
+                            if (runsLog.entries.size () < onChain)
+                                std::printf ("  （下面看最近 %zu 次）\n", runsLog.entries.size ());
+                        }
+                        else if (runsLog.truncated)
                             std::printf ("--- 连着看（文件里 %zu 次，这里看最近 %zu 次）---\n",
                                          runsLog.fileCount, runsLog.entries.size ());
                         else
@@ -1149,6 +1184,10 @@ int main (int argc, char **argv)
                             std::printf ("  （这一趟顺手把前面几条挪进了 %s.1：主文件到上限了。"
                                          "「连续几次」照数，不受影响）\n",
                                          runsPath.c_str ());
+                        if (rolledGone > 0)
+                            std::printf ("  （最旧的那一级满了，%zu 条退出文件 —— "
+                                         "次数记在头行里，「一共几次」不会因此变少）\n",
+                                         rolledGone);
                         if (!runsRotateWhy.empty ())
                             std::printf ("  ★ 归档没做成：%s（这次记录已经在文件里了；"
                                          "文件会继续变长，不影响结论）\n",

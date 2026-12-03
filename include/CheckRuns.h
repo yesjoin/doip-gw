@@ -29,6 +29,7 @@
 #include "DenyLedger.h"           // parseDec
 #include "RunDup.h"               // M65：序号重号 / 回退 / 缺号分开判
 #include "RunRotate.h"            // M66：主文件满了往哪滚
+#include "RunTotal.h"             // M67：滚出去的次数记在头行
 #include "Sha256.h"
 
 namespace doip
@@ -146,6 +147,10 @@ struct RunLog
     // 没有就是不知道 —— 那就不能拿「同一台机器」的硬判据（M60）去硬判。
     bool                  machineKnown = false;
     std::string           machineTag;
+    // M67：已经滚出去（不再在链上）的巡检次数。droppedKnown 为假 = 这份历史没记，
+    // 那时只能说「手上还有多少」，不能说「一共多少」。
+    bool                  droppedKnown = false;
+    std::size_t           dropped      = 0;
 
     bool empty () const { return entries.empty (); }
     const RunEntry *last () const { return entries.empty () ? nullptr : &entries.back (); }
@@ -346,6 +351,10 @@ struct Head
     int         zoneSec      = 0;
     bool        machineKnown = false;
     std::string machineTag;
+    // M67：已经滚出去（不再在链上）的巡检次数。
+    // ★ 不知道就是不知道：缺失不等于 0（见 RunTotal.h 的三态）。
+    bool        droppedKnown = false;
+    std::size_t dropped      = 0;
 };
 
 inline bool parseHeadFull (const std::string &line, Head &h, std::string &why)
@@ -451,7 +460,24 @@ inline bool parseHeadFull (const std::string &line, Head &h, std::string &why)
             h.machineTag   = tg;
             continue;
         }
-        why = "历史文件版本行里有看不懂的字段（只认 TZ= 和 M=）";
+        if (t.rfind ("DROPPED=", 0) == 0)
+        {
+            if (h.droppedKnown)
+            {
+                why = "历史文件版本行里的 DROPPED= 写了两遍";
+                return false;
+            }
+            std::size_t n = 0;
+            if (!runtotal::parseCount (t.substr (8), n))
+            {
+                why = "历史文件版本行里的 DROPPED= 写坏了（要十进制，不超过一亿）";
+                return false;
+            }
+            h.droppedKnown = true;
+            h.dropped      = n;
+            continue;
+        }
+        why = "历史文件版本行里有看不懂的字段（只认 TZ= / M= / DROPPED=）";
         return false;
     }
 
@@ -514,6 +540,8 @@ inline bool runParse (const std::string &text, RunLog &out, std::string &why,
         out.zoneSec      = h.zoneSec;
         out.machineKnown = h.machineKnown;
         out.machineTag   = h.machineTag;
+        out.droppedKnown = h.droppedKnown;   // M67
+        out.dropped      = h.dropped;
     }
     out.v2  = v2;
     out.ver = ver;
@@ -591,6 +619,24 @@ inline bool runFileExists (const std::string &p)
     if (f == nullptr) return false;
     std::fclose (f);
     return true;
+}
+
+// M67：一份历史里有多少条数据行（只数 `R ` 开头的物理行，不校验内容）。
+// 用在「最旧那一级归档要被删掉」之前 —— 数它是为了之后还能说出「滚出去几条」。
+inline std::size_t runCountDataLines (const std::string &p)
+{
+    std::FILE *f = std::fopen (p.c_str (), "rb");
+    if (f == nullptr) return 0;
+    std::size_t n    = 0;
+    bool        lineStart = true;
+    char        c    = 0;
+    while (std::fread (&c, 1, 1, f) == 1)
+    {
+        if (lineStart && c == 'R') ++n;   // 只认行首那个 R（「R 0001 …」）
+        lineStart = (c == '\n');
+    }
+    std::fclose (f);
+    return n;
 }
 
 // 读一份历史，**不截断**（keep=0），好把各段完整拼起来。
@@ -719,10 +765,13 @@ inline bool runWriteAtomic (const std::string &path, const std::string &text, st
 //   调用方要按这个说话（M66 的坑：把「没滚」也算成滚了，报告就会天天说
 //   「顺手挪了」，而文件根本没动）。
 inline bool runRotate (const std::string &path, std::size_t keep, std::size_t maxArch,
-                       std::string &why, bool &rotated)
+                       std::string &why, bool &rotated, std::size_t *droppedNow = nullptr,
+                       std::size_t *droppedTotal = nullptr)
 {
     why.clear ();
     rotated = false;
+    if (droppedNow) *droppedNow = 0;
+    if (droppedTotal) *droppedTotal = 0;
     if (keep == 0) return true;
 
     std::FILE *f = std::fopen (path.c_str (), "rb");
@@ -755,6 +804,10 @@ inline bool runRotate (const std::string &path, std::size_t keep, std::size_t ma
         head    = lines[0];
         headEnd = 1;
     }
+    // M67：这一份原来记着「滚出去多少」—— 没有就是 0（论证：丢只发生在
+    // .maxArch 存在时，而它不存在就说明从没丢过；M66 之前更是只增不减）。
+    std::size_t base = 0;
+    if (!head.empty ()) runtotal::readTag (head, base);
 
     std::vector<std::string> body (lines.begin () + static_cast<long> (headEnd), lines.end ());
     std::size_t              rcount = 0;
@@ -774,16 +827,23 @@ inline bool runRotate (const std::string &path, std::size_t keep, std::size_t ma
     }
 
     // 滚动：.maxArch 丢，.maxArch-1 → .maxArch，…，.1 → .2
+    // M67：最旧那一级被删之前，先数清它有多少条 —— 那些巡检次数从这一刻起
+    // 只剩头行里那个数字还记着。这就是「滚出去多少还数得回来」的全部依据。
+    std::size_t gone = 0;
     for (std::size_t level = maxArch; level >= 2; --level)
     {
         const std::string from = runrotate::archivePath (path, level - 1);
         const std::string to   = runrotate::archivePath (path, level);
         if (!runFileExists (from)) continue;
-        if (level == maxArch) std::remove (to.c_str ());   // 最旧的那份让位
+        if (level == maxArch)
+        {
+            gone = runCountDataLines (to);   // 它此刻还在，先数再删
+            std::remove (to.c_str ());       // 最旧的那份让位
+        }
         std::rename (from.c_str (), to.c_str ());
     }
 
-    // 写 .1：头行 + 前面那一段
+    // 写 .1：头行 + 前面那一段（头行是**搬走那一刻的样子**，DROPPED 也一起冻结）
     {
         std::string t;
         if (!head.empty ()) t += head + "\n";
@@ -793,12 +853,20 @@ inline bool runRotate (const std::string &path, std::size_t keep, std::size_t ma
 
     // 主文件：头行 + 留下的那一段
     {
+        // M67：头行多一笔「滚出去多少」。原来没有这个字段就按 0 算 ——
+        // 这条是准的：丢只发生在 .maxArch 存在时，而它不存在就说明从没丢过
+        // （M66 之前更是只增不减）。写完这一趟，这份历史就有账了。
+        std::string newHead = head;
+        if (!head.empty ())
+            newHead = runtotal::withTag (head, base + gone);
         std::string t;
-        if (!head.empty ()) t += head + "\n";
+        if (!newHead.empty ()) t += newHead + "\n";
         for (std::size_t i = idx; i < body.size (); ++i) t += body[i] + "\n";
         if (!runWriteAtomic (path, t, why)) return false;
     }
     rotated = true;   // 两份都写下去了，才算真滚过
+    if (droppedNow) *droppedNow = gone;
+    if (droppedTotal) *droppedTotal = base + gone;
     return true;
 }
 
