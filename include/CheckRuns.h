@@ -21,6 +21,7 @@
 //   序号连续是这一套的老规矩（M36 流式账）。中间少一号，说明有人删了一行——
 //   那不是「数据问题」，是「历史被动过」，必须说得出来。
 // ============================================================================
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -30,6 +31,7 @@
 #include "RunDup.h"               // M65：序号重号 / 回退 / 缺号分开判
 #include "RunRotate.h"            // M66：主文件满了往哪滚
 #include "RunTotal.h"             // M67：滚出去的次数记在头行
+#include "RunLedger.h"            // M68：头行的账，用归档对一遍
 #include "Sha256.h"
 
 namespace doip
@@ -639,14 +641,39 @@ inline std::size_t runCountDataLines (const std::string &p)
     return n;
 }
 
+// M68：把一份历史读出来的东西，压成「一级的账」。
+// 墙钟只在 v2 起才有；v1 的老文件 firstWall/lastWall 留 0，时间序那一环跳过。
+inline runledger::Level levelOf (std::size_t level, const RunLog &log)
+{
+    runledger::Level l;
+    l.level   = level;
+    l.knownD  = log.droppedKnown;
+    l.dropped = log.dropped;
+    l.rows    = log.fileCount;
+    if (!log.entries.empty () && log.ver >= 2)
+    {
+        const std::uint64_t f = log.entries.front ().wall;
+        const std::uint64_t t = log.entries.back ().wall;
+        if (f != 0 && t != 0)
+        {
+            l.knownW    = true;
+            l.firstWall = f;
+            l.lastWall  = t;
+        }
+    }
+    return l;
+}
+
 // 读一份历史，**不截断**（keep=0），好把各段完整拼起来。
 // 读的是归档，坏了就丢那一份并计数 —— 不能因为最旧的一份坏了，把主文件也判死。
 inline bool runLoadChain (const std::string &path, RunLog &out, bool &exists, std::string &why,
-                          std::size_t *archivesRead = nullptr, std::size_t maxArch = 8)
+                          std::size_t *archivesRead = nullptr, std::size_t maxArch = 8,
+                          std::vector<runledger::Level> *levels = nullptr)
 {
     out = RunLog ();
     why.clear ();
     if (archivesRead) *archivesRead = 0;
+    if (levels) levels->clear ();
 
     RunLog      main;
     bool        mainExists = false;
@@ -679,6 +706,12 @@ inline bool runLoadChain (const std::string &path, RunLog &out, bool &exists, st
         bad += a.badLines;
         fc  += a.fileCount;
         ++arch;
+
+        // M68：每一级的账单独记一份 —— 后面要用它跟主文件头行对。
+        // 只记「头行说什么、这一份里有多少条、第一/最后一条是哪一刻」，
+        // 不记内容：对账要的是账，不是巡检详情。
+        if (levels)
+            levels->push_back (levelOf (level, a));
     }
 
     all.insert (all.end (), main.entries.begin (), main.entries.end ());
@@ -728,6 +761,12 @@ inline bool runLoadChain (const std::string &path, RunLog &out, bool &exists, st
     }
     out.entries = std::move (all);
     if (archivesRead) *archivesRead = arch;
+    if (levels)
+    {
+        // 归档是 .N … .1 的顺序收进来的，对账要「新的在前」
+        std::reverse (levels->begin (), levels->end ());
+        levels->insert (levels->begin (), levelOf (0, main));   // 主文件排第一
+    }
     return true;
 }
 

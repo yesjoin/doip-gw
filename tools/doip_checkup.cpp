@@ -93,6 +93,8 @@ void usage (const char *me)
         "                    回退（文件被覆盖/拼接）分开报。用 --runs 才记。\n"
         "                    ★ 循环模式（--watch）下改成「变了才记」：三层状态与历史\n"
         "                      最后一条一样就不写（便条照滚，那是心跳）。单趟照旧每次一条。\n"
+        "                    ★ M68：头行的 DROPPED 会和归档对一遍（主 ≥ .1、逐级不增、\n"
+        "                      行的时间不倒流）。对不上单独点名，不装作没看见。\n"
         "      --fleet + --runs 还会打印「稳不稳」（M46）：时好时坏的车单独列一段。\n"
         "                    ★ 判据是「坏成 ≥ 2 段」不是「切换次数」：净 脏 脏 净 是一段\n"
         "                      故障修好了，不算来回；脏 净 脏 才报。\n"
@@ -723,6 +725,11 @@ int main (int argc, char **argv)
             std::size_t   rolledGone  = 0;   // M67：这一趟有几条从文件里退出去了
             std::size_t   archRead    = 0;   // M66：读链时接上了几份归档
             audit::RunLog runsLog;
+            // M68：每一级的账（头行说的数 / 有几条 / 首尾那一刻）——
+            // 读的时候顺手记下来，后面跟主文件头行对一遍。
+            std::vector<runledger::Level> runLevels;
+            bool                                ledgerChecked = false;
+            runledger::Verdict           ledgerVerdict;
             audit::RecordAgree recCheck;   // M48：两份记录的自洽校验（没有第二份就保持空）
             // M56：这份历史的「几点」该按哪个时区说 —— 头行记了就按它，没记就按本机现在这个。
             // M57：人给了 --tz 就按人给的（人知道这份文件是从哪儿拷来的）。
@@ -745,7 +752,8 @@ int main (int argc, char **argv)
                 }
 
                 // M66：读的是「归档链」—— .N … .1 再接主文件，行序就是时间序。
-                if (!audit::runLoadChain (runsPath, runsLog, runsExist, runsWhy, &archRead))
+                if (!audit::runLoadChain (runsPath, runsLog, runsExist, runsWhy, &archRead, 8,
+                                          &runLevels))
                 {
                     runsOk = false;   // 读不出来就不追加：往坏文件后面接，只会让它更烂
                 }
@@ -753,6 +761,13 @@ int main (int argc, char **argv)
                 {
                     // M56：头行记了时区就按它解释这份历史（人在别的时区打开也说得对）
                     // M57：人给了 --tz 就以人为准 —— 但谁说的都记着，报告里说清
+                    // M68：对账要在「刚读到的样子」上算 —— 这一趟可能还会滚、
+                    // 还会写，那之后的文件已经不是对账要说的那份文件了。
+                    if (runLevels.size () > 1)
+                    {
+                        ledgerVerdict = runledger::checkAll (runLevels);
+                        ledgerChecked = true;
+                    }
                     if (runsLog.zoneKnown) histZone = runsLog.zoneSec;
                     zoneSrc = runsLog.zoneKnown ? 0 : 2;
                     if (tzArgSec != audit::kZoneUnset)
@@ -1180,6 +1195,29 @@ int main (int argc, char **argv)
                             std::printf ("  （这份历史由 %zu 份归档 + 主文件接起来；"
                                          "行序和序号都是连续的）\n",
                                          archRead);
+
+                        // M68：头行的账，用归档对一遍。
+                        // 只在「对不上」时出声 —— 一致是默认（M42 起的口径）；
+                        // 没记 DROPPED / 没归档也不在这里提，上面那句
+                        // 「更早滚出去多少，这份历史没记」已经把话说完了。
+                        if (ledgerChecked && (ledgerVerdict.code == runledger::kMainBelow ||
+                                              ledgerVerdict.code == runledger::kNotMonotone ||
+                                              ledgerVerdict.code == runledger::kTimeBackwards))
+                        {
+                            std::printf ("--- 对账（头行的账 vs 归档）---\n");
+                            std::printf ("  · %s\n", runledger::why (ledgerVerdict).c_str ());
+                            // 只有「主比 .1 小」这一种，两头算出来的总数才不一样；
+                            // 差额就是头行少记的那几次。别的两种（调位 / 时间倒退）
+                            // 总数是平的，再摆一遍数字只会让人多看两行。
+                            if (ledgerVerdict.code == runledger::kMainBelow)
+                                std::printf ("  · 两头算：头行说一共 %zu 次；"
+                                             "从 .1 那份账倒推是 %zu 次 —— 头行少了 %zu 次\n",
+                                             ledgerVerdict.a, ledgerVerdict.b,
+                                             ledgerVerdict.b - ledgerVerdict.a);
+                            std::printf ("  （这是从磁盘上读到的样子。对不上说明有人改过，"
+                                         "或者文件被换过 —— 这次照常出结论，"
+                                         "但这份历史的账别当准）\n");
+                        }
                         if (rotateCount > 0)
                             std::printf ("  （这一趟顺手把前面几条挪进了 %s.1：主文件到上限了。"
                                          "「连续几次」照数，不受影响）\n",
