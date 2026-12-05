@@ -105,10 +105,10 @@ p, key = sys.argv[1], bytes.fromhex(sys.argv[2])
 lines = open(p, encoding='utf-8').read().split('\n')
 out = []
 for l in lines:
-    if l.startswith('DOIPANCHOR 4'):
+    if l.startswith('DOIPANCHOR 4') or l.startswith('DOIPANCHOR 5'):
         out.append('DOIPANCHOR 3'); continue
     if l.startswith('A '):
-        body = l.split(' MAC=')[0].rsplit(' ', 2)[0]     # 去掉最后两段（位图、窗口指纹）
+        body = ' '.join(l.split(' MAC=')[0].split(' ')[:9])   # 只留到行指纹（= v3）
         mac = hmac.new(key, ('doip-anchor|v1|' + body).encode(), hashlib.sha256).hexdigest()[:32]
         out.append(body + ' MAC=' + mac); continue
     out.append(l)
@@ -127,7 +127,7 @@ A="$D/anchor.txt"
 echo "=== 段一：第一趟 → 建 v4 锚（多记「序号窗口」）==="
 # ============================================================================
 ck 0 "$(run_ck "$D" --key "$KEY" --runs-keep 100 --anchor "$A")" "第一趟 → 退 0"
-ck 1 "$(grep -c '^DOIPANCHOR 4$' "$A")" "★ 锚头行是 M73 的版本"
+ck 1 "$(grep -cE '^DOIPANCHOR (4|5)$' "$A")" "★ 锚头行是 M73 的版本"
 ck 1 "$(grep -cE '^A [0-9]{6} [0-9]{8} [0-9]+ [0-9]+ [0-9]+ [0-9]{8} [0-9a-f]{32} [0-9a-f]{8} [0-9a-f]{8} [0-9a-f]{32} MAC=[0-9a-f]{32}$' "$A")" \
    "★ 锚行十段：… 链指纹 + 最后一行 + 窗口位图 + 窗口指纹 + MAC"
 

@@ -28,6 +28,7 @@
 #include <ctime>
 #include <algorithm>
 #include <string>
+#include <map>
 #include <utility>
 #include <vector>
 #include "ActivationAuth.h"
@@ -537,6 +538,77 @@ void windowOfRuns (const std::string &runsPath, std::uint32_t hi, std::size_t wi
     if (!lines.empty ()) digest = runanchor::chainDigest (lines);
 }
 
+// M74：按序号分桶重算 —— 桶 b 装序号 (b-1)*32+1 … b*32，桶满了就该一动不动。
+// 从第 1 桶往上数：满一桶就把它的摘要推进桶链；遇到不满的桶就停手（记下是第几桶）。
+// 最底下那几桶不满 = 被 keep 滚出去了，不算改（rolled）；中间不满 = 少了行（firstShort）。
+void bucketsOfRuns (const std::string &runsPath, std::uint32_t upto, runanchor::BucketProbe &out)
+{
+    out = runanchor::BucketProbe ();
+    if (upto == 0) return;
+    const std::uint32_t top = upto * runanchor::kBucket;
+    std::map<unsigned long, std::string> by;   // 只收桶里的序号，别的不管
+    const std::string files[4] = {runsPath + ".3", runsPath + ".2", runsPath + ".1", runsPath};
+    for (const std::string &f : files)
+    {
+        std::string text;
+        std::string why;
+        bool        exists = false;
+        if (!readTextFile (f, text, exists, why) || !exists) continue;
+        std::istringstream in (text);
+        std::string        line;
+        bool               first = true;
+        while (std::getline (in, line))
+        {
+            if (first) { first = false; continue; }
+            if (line.empty ()) continue;
+            const std::size_t p = line.find (' ');
+            if (p == std::string::npos) continue;
+            const std::size_t q = line.find (' ', p + 1);
+            if (q == std::string::npos) continue;
+            const std::string num = line.substr (p + 1, q - p - 1);
+            bool              ok  = !num.empty ();
+            for (char c : num)
+                if (c < '0' || c > '9') { ok = false; break; }
+            if (!ok) continue;
+            const unsigned long seq = std::strtoul (num.c_str (), nullptr, 10);
+            if (seq >= 1 && seq <= top) by[seq] = line;
+        }
+    }
+    std::vector<std::string> parts;
+    for (std::uint32_t b = 1; b <= upto; ++b)
+    {
+        const unsigned long lo = static_cast<unsigned long> (b - 1) * runanchor::kBucket + 1;
+        const unsigned long hi = lo + runanchor::kBucket - 1;
+        std::vector<std::string> rowsIn;
+        std::vector<unsigned long> missing;
+        for (unsigned long s = lo; s <= hi; ++s)
+        {
+            const auto it = by.find (s);
+            if (it == by.end ()) missing.push_back (s);
+            else rowsIn.push_back (it->second);
+        }
+        if (missing.empty ())
+        {
+            parts.push_back ("B" + std::to_string (b) + " " + runanchor::chainDigest (rowsIn));
+            out.done = b;
+            continue;
+        }
+        // 缺的全是最低那一段（连续）→ 是从头上滚出去的，不是被删的
+        bool prefix = true;
+        for (std::size_t i = 0; i < missing.size (); ++i)
+            if (missing[i] != lo + i) { prefix = false; break; }
+        if (prefix && out.done == 0)
+        {
+            ++out.rolled;
+            continue;
+        }
+        out.firstShort   = b;
+        out.firstMissing = static_cast<std::uint32_t> (missing.front ());
+        break;
+    }
+    if (!parts.empty ()) out.digest = runanchor::chainDigest (parts);
+}
+
 }   // namespace
 
 int main (int argc, char **argv)
@@ -988,10 +1060,14 @@ int main (int argc, char **argv)
                             if (anchorWatch.winSeen)
                                 windowOfRuns (runsPath, anchorWatch.winK, runanchor::kWindow,
                                               winProbe.bits, winProbe.digest);
+                            // M74：再按锚记下的「到第几桶」把那些桶重算一遍
+                            runanchor::BucketProbe bucketProbe;
+                            if (anchorWatch.bucketSeen)
+                                bucketsOfRuns (runsPath, anchorWatch.bucketN, bucketProbe);
                             anchorVerdict = runanchor::audit (anchorWatch, runsLog.droppedKnown,
                                                               runsLog.dropped, rowsNow, maxSeqNow,
                                                               wallNow, chainOfRuns (runsPath),
-                                                              probe, winProbe);
+                                                              probe, winProbe, bucketProbe);
                             // 锚自己坏了（缺号/重号/回退）改的是「锚还能不能信」，
                             // 不是「账有没有问题」—— 出声，但不动退出码（M65 的老口径）。
                             if (anchorVerdict.code == runanchor::kDroppedLost ||
@@ -1003,7 +1079,9 @@ int main (int argc, char **argv)
                                 anchorVerdict.code == runanchor::kRowChanged ||
                                 anchorVerdict.code == runanchor::kRowGone ||
                                 anchorVerdict.code == runanchor::kWindowChanged ||
-                                anchorVerdict.code == runanchor::kWindowSet)
+                                anchorVerdict.code == runanchor::kWindowSet ||
+                                anchorVerdict.code == runanchor::kBucketChanged ||
+                                anchorVerdict.code == runanchor::kBucketSet)
                                 g_anchorBad = true;
                         }
                     }
@@ -1123,6 +1201,19 @@ int main (int argc, char **argv)
                                             al.winKnown = true;
                                             al.winBits  = wb;
                                             al.winSha   = wd;
+                                        }
+                                    }
+                                    // M74：再记「窗口外的老行」—— 账里最大序号越过了几桶，
+                                    // 就把那几桶的摘要滚在一起记住。
+                                    {
+                                        const std::uint32_t upto = re.seq / runanchor::kBucket;
+                                        runanchor::BucketProbe bp;
+                                        if (upto > 0) bucketsOfRuns (runsPath, upto, bp);
+                                        if (bp.done > 0 && !bp.digest.empty ())
+                                        {
+                                            al.bucketKnown = true;
+                                            al.bucketN     = bp.done;
+                                            al.bucketSha   = bp.digest;
                                         }
                                     }
                                     anchorWrote = appendAnchor (anchorPath, al, *key, anchorFresh,
@@ -1553,10 +1644,17 @@ int main (int argc, char **argv)
                                     std::printf ("  （这一条按序号认人，不看条数：删几行、再补几行，"
                                                  "条数一变 M71 就不比了，锚记过的那一行却还认得出来。"
                                                  " 被滚出去的不算 —— 滚是从头上滚，序号比窗口还老就不问了）\n");
-                                else if (anchorVerdict.code == runanchor::kWindowChanged)
+                                else if (anchorVerdict.code == runanchor::kWindowChanged ||
+                                         anchorVerdict.code == runanchor::kWindowSet)
                                     std::printf ("  （这一条比的是「同一批序号上的那几条」："
                                                  "条数怎么变都比，删中间几行、末尾再补几行也躲不过。"
                                                  " 窗口里的行被滚出去了就说条数对不上、不比 —— 不冤枉滚动）\n");
+                                else if (anchorVerdict.code == runanchor::kBucketChanged ||
+                                         anchorVerdict.code == runanchor::kBucketSet)
+                                    std::printf ("  （这一条管窗口之外的老行：一桶 32 条，桶满了就固化。"
+                                                 "窗口只有 32 个位置，比它老的行原本谁也管不着 —— "
+                                                 "删一条老的、末尾再补一条新的，条数还接得上。"
+                                                 " 最底下几桶被 keep 滚出去了就不比，不冤枉滚动）\n");
                                 else
                                     std::printf ("  （锚只增不减，它记过的最大值就是下界。账变得比它小 ——"
                                                  " 不管是签名被抹掉了，还是改完又重签了一遍，都躲不过这一条）\n");
@@ -1574,6 +1672,11 @@ int main (int argc, char **argv)
                                      anchorWatch.lines > 0)
                                 std::printf ("  （这份锚还是 M72 的格式，没记「序号窗口的指纹」："
                                              "删中间几行、末尾再补几行这类改法，这一趟还看不出来。"
+                                             "这一趟起按新格式记）\n");
+                            else if (anchorWatch.winSeen && !anchorWatch.bucketSeen &&
+                                     anchorWatch.lines > 0)
+                                std::printf ("  （这份锚还是 M73 的格式，没记「窗口之外那几桶」："
+                                             "比窗口还老的行被删被改，这一趟还看不出来。"
                                              "这一趟起按新格式记）\n");
                             else if (!anchorWrote && key == nullptr)
                                 std::printf ("  （这次没带密钥，锚没写 —— 锚行要 MAC，没 MAC 的锚谁都能改）\n");

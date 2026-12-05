@@ -338,6 +338,79 @@ int main ()
             "H10 老锚不比窗口（不拿「没记」当「对不上」）");
     }
 
+    std::printf ("== I 窗口之外的老行（M74）==\n");
+    {
+        ra::Line l = mk (5, 100, 1764000400, 0, true, 40, 40);
+        l.chainKnown = true;
+        l.chain      = ra::chainDigest ({"R 1"});
+        l.rowKnown   = true;
+        l.row        = "a1b2c3d4";
+        l.winKnown   = true;
+        l.winBits    = 0xFFFFFFFFu;   // 窗口 9～40 全在
+        l.winSha     = ra::chainDigest ({"R 9", "R 40"});
+        l.bucketKnown = true;
+        l.bucketN     = 1;            // 第 1 桶（1～32）满了
+        l.bucketSha   = ra::chainDigest ({"B1 x"});
+        const std::string s = ra::lineOf (l, kA);
+        ck (s.find (" 1 " + l.bucketSha + " MAC=") != std::string::npos,
+            "I1 v5 行把「到第几桶 + 桶链摘要」写在窗口之后、MAC 之前");
+        ra::Line    back;
+        std::string why;
+        bool        shaped = false;
+        ck (ra::parseLine (s, back, why, shaped) && back.bucketKnown && back.bucketN == 1 &&
+                back.bucketSha == l.bucketSha,
+            "I2 十三段的行读得回来");
+        const ra::Watch w = ra::watchOf (std::string (ra::kHeader) + "\n" + s, &kA);
+        ck (w.bucketSeen && w.bucketN == 1, "I3 锚记住了「到第 1 桶」");
+        // 这几项要测的是「桶」，窗口得先对上 —— 不然先撞 M73 的窗口那一条。
+        ra::WindowProbe wp;
+        wp.bits   = 0xFFFFFFFFu;
+        wp.digest = l.winSha;
+        ra::BucketProbe p;
+        p.done   = 1;
+        p.digest = l.bucketSha;
+        ck (ra::audit (w, true, 0, 43, 44, 1764000500, "", ra::RowProbe (), wp, p).code ==
+                ra::kAgree,
+            "I4 桶没动 → 沉默（账从 40 条长到 43 条也比）");
+        p.digest = ra::chainDigest ({"B1 y"});
+        ck (ra::audit (w, true, 0, 43, 44, 1764000500, "", ra::RowProbe (), wp, p).code ==
+                ra::kBucketChanged,
+            "I5 ★ 窗口之外的老行被换过 → 抓（条数还变多了、末尾也没动）");
+        p.done        = 0;
+        p.rolled      = 1;
+        p.digest      = ra::chainDigest ({"B2 z"});
+        ck (ra::audit (w, true, 0, 43, 44, 1764000500, "", ra::RowProbe (), wp, p).code ==
+                ra::kAgree,
+            "I6 第 1 桶整桶被 keep 滚掉了 → 不比，不冤枉滚动");
+        ra::BucketProbe q;
+        q.done       = 1;
+        q.firstShort = 2;             // 第 2 桶少了行，而第 1 桶是满的
+        q.digest     = l.bucketSha;
+        ck (ra::audit (w, true, 0, 43, 64, 1764000500, "", ra::RowProbe (), wp, q).code ==
+                ra::kBucketSet,
+            "I7 ★ 满桶之后那一桶少了一条 → 抓（不是滚动，滚动只会缺在底下）");
+    }
+    {
+        ra::Line l = mk (4, 100, 1764000300, 0, true, 42, 42);
+        l.chainKnown = true;
+        l.chain      = ra::chainDigest ({"R 1"});
+        l.rowKnown   = true;
+        l.row        = "a1b2c3d4";
+        l.winKnown   = true;
+        l.winBits    = 0xFFFFFFFFu;
+        l.winSha     = ra::chainDigest ({"R 11", "R 42"});
+        const ra::Watch w = ra::watchOf (std::string (ra::kHeaderV4) + "\n" + ra::lineOf (l, kA), &kA);
+        ck (w.winSeen && !w.bucketSeen, "I8 M73 写的 v4 锚读得回来，但没有「窗口之外那几桶」");
+        ra::BucketProbe p;
+        p.done   = 2;
+        p.digest = ra::chainDigest ({"B1 q"});
+        ck (ra::audit (w, true, 0, 43, 44, 1764000400, "", ra::RowProbe (), ra::WindowProbe (), p)
+                .code != ra::kBucketChanged,
+            "I9 老锚不比这一项（不拿「没记」当「对不上」）");
+        ra::Watch v1 = ra::watchOf (std::string (ra::kHeaderV1) + "\n" + ra::lineOf (mk (1, 1, 100, 0, true, 3, 3), kA), &kA);
+        ck (v1.lines == 1 && !v1.bucketSeen, "I10 M70 的 v1 锚照样读（五个版本都认）");
+    }
+
     std::printf ("\n通过 %d 项，失败 %d 项\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

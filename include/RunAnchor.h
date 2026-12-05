@@ -61,6 +61,18 @@
 //   两件事分开说：位图不一样 → 该在的不在 / 不该在的冒出来；位图一样而指纹不一样
 //   → 序号一个不多一个不少，内容被换了。条数怎么变都比 —— 它对齐的是「序号」。
 //   窗口里整段已经被滚出去（keep 太小）→ 位图对不上 → 只说「对不上」，不定案。
+//
+// 【M74：窗口只有 32 个位置，比它老的行谁也管不着】
+//   账跑到 42 条，窗口是 11～42。删掉第 5 条（窗口外）、末尾补 43、44：
+//     条数变多（M71 不比）、末尾没动（M72 不响）、窗口那 32 条没碰（M73 不响）
+//   → 巡检退 0。比 M73 更狠：老行随便改。
+//   所以 M74 按**序号分桶**（一桶 32 条），桶一满就固化：
+//       BUCKET=<到第几桶> <32hex 桶链摘要>
+//   桶 b 装序号 (b-1)*32+1 … b*32；桶链摘要 = 各桶摘要按顺序再滚一遍。
+//   下一趟重算前 N 桶：
+//     摘要不一样            → 老行被换过（kBucketChanged）
+//     中间某桶不满、新的都满 → 老行被删了（kBucketSet）
+//     只缺最底下几桶        → 被 keep 滚出去了，不比，不冤枉
 // ============================================================================
 
 #include <cstddef>
@@ -78,11 +90,13 @@
 namespace doip {
 namespace runanchor {
 
-inline constexpr const char *kHeader    = "DOIPANCHOR 4";   // M73 写的版本
+inline constexpr const char *kHeader    = "DOIPANCHOR 5";   // M74 写的版本
+inline constexpr const char *kHeaderV4  = "DOIPANCHOR 4";   // M73 写的，还能读
 inline constexpr const char *kHeaderV3  = "DOIPANCHOR 3";   // M72 写的，还能读
 inline constexpr const char *kHeaderV2  = "DOIPANCHOR 2";   // M71 写的，还能读
 inline constexpr const char *kHeaderV1  = "DOIPANCHOR 1";   // M70 写的，还能读
 inline constexpr std::uint32_t kWindow  = 32;               // M73：按序号窗口比多少条
+inline constexpr std::uint32_t kBucket  = 32;               // M74：一桶装多少条（与窗口同宽）
 inline constexpr const char *kMacTag    = " MAC=";
 inline constexpr const char *kDomain    = "doip-anchor|v1|";
 inline constexpr const char *kChainSeed = "doip-chain|v1|";  // 链指纹的域分离前缀
@@ -103,6 +117,10 @@ struct Line
     bool          winKnown     = false;  // M73：这一行有没有记「序号窗口」
     std::uint32_t winBits      = 0;      // 窗口里哪些序号当时在（第 i 位 = 第 K-31+i 行）
     std::string   winSha;                // 那些行按序号滚出来的指纹（32 位十六进制）
+    // M74：窗口管不到的老行，按序号分桶，桶满了就固化（记到第几桶 + 桶链摘要）
+    bool          bucketKnown  = false;
+    std::uint32_t bucketN      = 0;      // 已经完整的最后一桶（桶 b 装序号 (b-1)*32+1 … b*32）
+    std::string   bucketSha;             // 桶 1..N 的摘要按顺序再滚一遍（32 位十六进制）
     std::string   mac;                   // 32 位十六进制
 };
 
@@ -134,6 +152,9 @@ inline std::string bodyOf (const Line &l)
     // M73：窗口（位图 + 指纹）排在最后，同样依附在链指纹之后。
     if (l.chainKnown && l.winKnown && !l.winSha.empty ())
         body += " " + bitsHex (l.winBits) + " " + l.winSha;
+    // M74：桶（到第几桶 + 桶链摘要）排在最末，依附在窗口之后。
+    if (l.chainKnown && l.winKnown && !l.winSha.empty () && l.bucketKnown && !l.bucketSha.empty ())
+        body += " " + std::to_string (l.bucketN) + " " + l.bucketSha;
     return body;
 }
 
@@ -199,11 +220,11 @@ inline bool parseLine (const std::string &lineIn, Line &out, std::string &why, b
         }
     }
     if (f.empty () || f[0] != "A") return false;
-    // A + 六段 = M70；+链指纹 = M71；+最后一行 = M72；+窗口（条数、指纹）= M73。
-    // 四个都收：升级当天不能等于「锚全坏了」。
-    if (f.size () < 7 || f.size () > 11 || f.size () == 10)
+    // A + 六段 = M70；+链指纹 = M71；+最后一行 = M72；+窗口（位图、指纹）= M73；
+    // +桶（到第几桶、桶链摘要）= M74。五个都收：升级当天不能等于「锚全坏了」。
+    if (f.size () < 7 || f.size () > 13 || f.size () == 10 || f.size () == 12)
     {
-        why = "A 行的段数不对（六到九段，或者十一段）";
+        why = "A 行的段数不对（六到九段、十一段，或者十三段）";
         return true;
     }
 
@@ -250,7 +271,7 @@ inline bool parseLine (const std::string &lineIn, Line &out, std::string &why, b
         out.row      = f[8];
         out.rowKnown = true;
     }
-    if (f.size () == 11)
+    if (f.size () == 11 || f.size () == 13)
     {
         // 位图：8 位十六进制 = 32 位，第 i 位 = 「第 K-31+i 行当时在不在」
         if (f[9].size () != 8) { why = "窗口位图长度不对"; return true; }
@@ -269,6 +290,18 @@ inline bool parseLine (const std::string &lineIn, Line &out, std::string &why, b
         out.winBits  = bits;
         out.winSha   = f[10];
         out.winKnown = true;
+    }
+    if (f.size () == 13)
+    {
+        // M74：桶号（十进制）+ 桶链摘要（32 位十六进制）
+        std::uint64_t bn = 0;
+        if (!num (f[11], bn)) { why = "桶号不是数"; return true; }
+        if (f[12].size () != runstamp::kSigLen) { why = "桶链摘要长度不对"; return true; }
+        for (char c : f[12])
+            if (!runstamp::isHex (c)) { why = "桶链摘要不是十六进制"; return true; }
+        out.bucketN     = static_cast<std::uint32_t> (bn);
+        out.bucketSha   = f[12];
+        out.bucketKnown = true;
     }
     return true;
 }
@@ -302,6 +335,10 @@ struct Watch
     std::uint32_t winK        = 0;
     std::uint32_t winBits     = 0;
     std::string   winSha;
+    // M74：最后一条**记了桶**的锚行（桶 1..bucketN 的摘要）
+    bool          bucketSeen  = false;
+    std::uint32_t bucketN     = 0;
+    std::string   bucketSha;
     std::string   why;
 };
 
@@ -318,12 +355,13 @@ inline Watch watchOf (const std::string &text, const auth::Secret *key)
         {
             first = false;
             if (line.rfind (kHeader, 0) == 0) continue;
+            if (line.rfind (kHeaderV4, 0) == 0) continue;   // M73 写的锚照样读
             if (line.rfind (kHeaderV3, 0) == 0) continue;   // M72 写的锚照样读
             if (line.rfind (kHeaderV2, 0) == 0) continue;   // M71 写的锚照样读
             if (line.rfind (kHeaderV1, 0) == 0) continue;   // M70 写的锚照样读
             if (line.empty ()) continue;
-            w.why = "锚的头不是 " + std::string (kHeader) + "（也不是 " + kHeaderV3 + " / " +
-                    kHeaderV2 + " / " + kHeaderV1 + "）";
+            w.why = "锚的头不是 " + std::string (kHeader) + "（也不是 " + kHeaderV4 + " / " +
+                    kHeaderV3 + " / " + kHeaderV2 + " / " + kHeaderV1 + "）";
             ++w.badLines;
             continue;
         }
@@ -384,6 +422,12 @@ inline Watch watchOf (const std::string &text, const auth::Secret *key)
             w.winBits = got[i].winBits;
             w.winSha  = got[i].winSha;
         }
+        if (got[i].bucketKnown)                    // 同上：取最后一条记过的
+        {
+            w.bucketSeen = true;
+            w.bucketN    = got[i].bucketN;
+            w.bucketSha  = got[i].bucketSha;
+        }
     }
     w.lines = got.size ();
     if (!got.empty ()) w.lastLineSeq = got.back ().seq;
@@ -404,7 +448,9 @@ enum Code
     kRowChanged   = 8,  // M72：锚记过的那个序号还在，但那一行不是原来那一行了
     kRowGone      = 9,  // M72：锚记过的那个序号不见了（而它本来还在窗口里）
     kWindowChanged = 10, // M73：同一批序号还在、条数也一样，内容却换了
-    kWindowSet     = 11  // M73：窗口里该在的不在、不该在的冒出来了
+    kWindowSet     = 11, // M73：窗口里该在的不在、不该在的冒出来了
+    kBucketChanged = 12, // M74：窗口之外的老行（已固化的桶）内容变了
+    kBucketSet     = 13  // M74：桶里少了一条，而且少的不是最底下那几桶
 };
 
 // M72：调用方去账里「按序号认人」，结果放在这里。
@@ -430,11 +476,22 @@ struct Verdict
     std::string why;
 };
 
+// M74：调用方按「锚记下的第几桶」把那些桶重算一遍，结果放在这里。
+struct BucketProbe
+{
+    std::uint32_t done        = 0;  // 从第 1 桶起，连续完整的最后一桶
+    std::uint32_t firstShort  = 0;  // 第一个「中间缺了行」的桶（0 = 没有）
+    std::uint32_t firstMissing = 0; // 那一桶里第一个缺的序号（点名字用）
+    std::uint32_t rolled      = 0;  // 最底下连续滚出去几桶（缺的全在最低那一段）
+    std::string   digest;           // 桶 1..done 的摘要按顺序再滚一遍
+};
+
 inline Verdict audit (const Watch &w, bool nowDroppedKnown, std::uint64_t nowDropped,
                       std::uint64_t nowRows, std::uint32_t nowMaxSeq, std::uint64_t nowWall,
                       const std::string &nowChain = std::string (),
                       const RowProbe &probe = RowProbe (),
-                      const WindowProbe &win = WindowProbe ())
+                      const WindowProbe &win = WindowProbe (),
+                      const BucketProbe &buckets = BucketProbe ())
 {
     Verdict v;
     if (w.badMac > 0)
@@ -550,6 +607,30 @@ inline Verdict audit (const Watch &w, bool nowDroppedKnown, std::uint64_t nowDro
             return v;
         }
     }
+    // M74：窗口之外的老行 —— 按「已经固化的桶」重算。
+    // 桶一旦满了就不该再变；变了（或中间少了一条）就是有人回去动了老账。
+    // 最底下几桶被 keep 滚出去了，只算「滚掉了」，不当成改动。
+    if (w.bucketSeen && w.bucketN > 0 && !w.bucketSha.empty ())
+    {
+        if (buckets.firstShort != 0 && buckets.rolled == 0)
+        {
+            v.code = kBucketSet;
+            v.why  = "第 " + std::to_string (buckets.firstMissing) +
+                     " 条（在已经满了的第 " + std::to_string (buckets.firstShort) +
+                     " 桶里）不见了，而比它新的行都还在";
+            return v;
+        }
+        if (buckets.rolled == 0 && buckets.done >= w.bucketN && !buckets.digest.empty () &&
+            buckets.digest != w.bucketSha)
+        {
+            v.code = kBucketChanged;
+            v.why  = "前 " + std::to_string (w.bucketN) + " 桶（第 1～" +
+                     std::to_string (w.bucketN * kBucket) +
+                     " 行）早就满了，这次重算的摘要却不一样（" + w.bucketSha.substr (0, 8) +
+                     " ≠ " + buckets.digest.substr (0, 8) + "）";
+            return v;
+        }
+    }
     return v;
 }
 
@@ -569,6 +650,8 @@ inline const char *codeWords (Code c)
     case kRowGone:      return "锚记过的那一行不见了";
     case kWindowChanged: return "同一批序号上的内容被换过";
     case kWindowSet:     return "窗口里该在的行不见了（或者多出来了）";
+    case kBucketChanged: return "窗口之外的老行被换过";
+    case kBucketSet:     return "窗口之外的老行少了一条";
     }
     return "?";
 }
