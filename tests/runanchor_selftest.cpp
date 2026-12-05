@@ -497,6 +497,69 @@ int main ()
             "J10 写完三行 → 下一行的前驱是最后那一行");
     }
 
+    std::printf ("== K 锚对着哪份账（M76）==\n");
+    {
+        ra::Line l = mk (1, 100, 1764000000, 0, true, 6, 6);
+        l.chainKnown = true;
+        l.chain      = ra::chainDigest ({"R 1"});
+        l.rowKnown   = true;
+        l.row        = "11112222";
+        l.prevKnown  = true;
+        l.prev       = ra::genesisPrev ();
+        l.machineKnown = true;
+        l.machine      = "11112222";
+        const std::string s = ra::lineOf (l, kA);
+        ck (s.find (" P=" + l.prev + " M=11112222 MAC=") != std::string::npos,
+            "K1 v7 行把机器指纹写在 P= 之后、MAC 之前");
+        ra::Line    back;
+        std::string why;
+        bool        shaped = false;
+        ck (ra::parseLine (s, back, why, shaped) && back.machineKnown && back.machine == "11112222",
+            "K2 十五段的行读得回来");
+        const ra::Watch w = ra::watchOf (std::string (ra::kHeader) + "\n" + s, &kA);
+        ck (w.machineSeen && w.machine == "11112222", "K3 锚记住了「这是哪台机器记的那份账」");
+        ck (ra::audit (w, true, 0, 6, 6, 1764000000, "", ra::RowProbe (), ra::WindowProbe (),
+                       ra::BucketProbe (), "11112222")
+                .code == ra::kAgree,
+            "K4 同一台机器 → 照常比、沉默");
+        // 换台机器：锚上的账和这次的账根本不是一份 —— 不许判「账里少了行」，那会冤枉账
+        ra::Verdict fv = ra::audit (w, true, 0, 4, 4, 1764000000, "", ra::RowProbe (),
+                                    ra::WindowProbe (), ra::BucketProbe (), "0904960e");
+        ck (fv.code == ra::kAnchorForeign && fv.code != ra::kSeqLost,
+            "K5 ★ 锚不是这份账的 → 只说这一句，不判「账里少了行」");
+        // 老锚没有 M=：不拿「没记」当「对不上」
+        ra::Line old = l;
+        old.machineKnown = false;
+        const ra::Watch ow =
+            ra::watchOf (std::string (ra::kHeader) + "\n" + ra::lineOf (old, kA), &kA);
+        ck (!ow.machineSeen &&
+                ra::audit (ow, true, 0, 6, 6, 1764000000, "", ra::RowProbe (), ra::WindowProbe (),
+                           ra::BucketProbe (), "0904960e")
+                        .code == ra::kAgree,
+            "K6 老锚没记机器指纹 → 照旧比，不硬判");
+        // 账里没有指纹（老 v1/v2 文件）：无处可比，也不硬判
+        ck (ra::audit (w, true, 0, 6, 6, 1764000000, "", ra::RowProbe (), ra::WindowProbe (),
+                       ra::BucketProbe (), "")
+                .code == ra::kAgree,
+            "K7 账里没记机器指纹 → 这一项不比，不冤枉");
+        // v6 锚（有 P= 没 M=）读得回来
+        ra::Watch v6 = ra::watchOf (std::string (ra::kHeaderV6) + "\n" + ra::lineOf (old, kA), &kA);
+        ck (v6.lines == 1 && !v6.machineSeen, "K8 M75 写的 v6 锚读得回来，但没有「对着哪份账」");
+        // 一行锚里换过机器：取最后一条记过的（与「按最后那段比」同口径）
+        ra::Line l2 = l;
+        l2.seq       = 2;
+        l2.machine   = "0904960e";
+        l2.prev      = ra::lineDigest (s.substr (0, s.size () - 1));
+        const ra::Watch mw = ra::watchOf (std::string (ra::kHeader) + "\n" + s +
+                                              ra::lineOf (l2, kA),
+                                          &kA);
+        ck (mw.machineSeen && mw.machine == "0904960e", "K9 锚里换过机器 → 取最后那一行记的");
+        ra::Watch v1 = ra::watchOf (std::string (ra::kHeaderV1) + "\n" +
+                                        ra::lineOf (mk (1, 1, 100, 0, true, 3, 3), kA),
+                                    &kA);
+        ck (v1.lines == 1 && !v1.machineSeen, "K10 M70 的 v1 锚照样读（六个版本都认）");
+    }
+
     std::printf ("\n通过 %d 项，失败 %d 项\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

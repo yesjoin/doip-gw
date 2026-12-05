@@ -126,10 +126,11 @@ p, key = sys.argv[1], bytes.fromhex(sys.argv[2])
 lines = open(p, encoding='utf-8').read().split('\n')
 out = []
 for l in lines:
-    if l.startswith('DOIPANCHOR 6'):
+    if l.startswith('DOIPANCHOR 6') or l.startswith('DOIPANCHOR 7'):
         out.append('DOIPANCHOR 5'); continue
     if l.startswith('A '):
-        body = ' '.join(l.split(' MAC=')[0].split(' ')[:-1])   # 去掉 P=
+        toks = [x for x in l.split(' MAC=')[0].split(' ') if not x.startswith('P=') and not x.startswith('M=')]
+        body = ' '.join(toks)   # 去掉 P= 和 M=（降级到 v5）
         mac = hmac.new(key, ('doip-anchor|v1|' + body).encode(), hashlib.sha256).hexdigest()[:32]
         out.append(body + ' MAC=' + mac); continue
     out.append(l)
@@ -150,10 +151,10 @@ A="$D/anchor.txt"
 echo "=== 段一：第一趟 → 建 v6 锚（十四段，末段 P=）==="
 # ============================================================================
 ck 0 "$(run_ck "$D" --key "$KEY" --runs-keep 500 --anchor "$A")" "第一趟 → 退 0"
-ck 1 "$(grep -c '^DOIPANCHOR 6$' "$A")" "★ 锚头行是 M75 的版本"
-ck 1 "$(grep -cE '^A .* [0-9]+ [0-9a-f]{32} P=[0-9a-f]{16} MAC=[0-9a-f]{32}$' "$A")" \
+ck 1 "$(grep -cE '^DOIPANCHOR (6|7)$' "$A")" "★ 锚头行是 M75 起的版本（6 或 7 都算）"
+ck 1 "$(grep -cE '^A .* [0-9]+ [0-9a-f]{32} P=[0-9a-f]{16}( M=[0-9a-f]{8})? MAC=[0-9a-f]{32}$' "$A")" \
    "★ 锚行十四段：… 桶链摘要 + P=（前驱）+ MAC"
-ck 1 "$(grep -cE " P=$GENESIS MAC=" "$A")" "第一行的前驱就是种子（不是随便一个常量）"
+ck 1 "$(grep -cE " P=$GENESIS( M=[0-9a-f]{8})? MAC=" "$A")" "第一行的前驱就是种子（不是随便一个常量）"
 
 # ============================================================================
 echo "=== 段二：第二趟 → 一致就沉默 ==="
@@ -200,7 +201,7 @@ downgrade_v5 "$D6/anchor.txt"
 ck 0 "$(run_ck "$D6" --key "$KEY" --runs-keep 500 --anchor "$D6/anchor.txt")" \
    "老锚 + 没动过的账 → 退 0"
 ckhas "$D6/out" "还是 M74 的格式" "★ 明说这一段还看不出来"
-ck 1 "$(grep -cE '^A .* P=[0-9a-f]{16} MAC=' "$D6/anchor.txt")" "这一趟起写的是 v6 行（带 P=）"
+ck 1 "$(tail -1 "$D6/anchor.txt" | grep -cE '^A .* P=[0-9a-f]{16} M=[0-9a-f]{8} MAC=')" "这一趟起写的是 v7 行（带 P= 和 M=）"
 
 # ============================================================================
 echo "=== 段七：反证 —— 没动过的基线再跑一趟 ==="

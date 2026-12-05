@@ -90,7 +90,8 @@
 namespace doip {
 namespace runanchor {
 
-inline constexpr const char *kHeader    = "DOIPANCHOR 6";   // M75 写的版本
+inline constexpr const char *kHeader    = "DOIPANCHOR 7";   // M76 写的版本
+inline constexpr const char *kHeaderV6  = "DOIPANCHOR 6";   // M75 写的，还能读
 inline constexpr const char *kHeaderV5  = "DOIPANCHOR 5";   // M74 写的，还能读
 inline constexpr const char *kHeaderV4  = "DOIPANCHOR 4";   // M73 写的，还能读
 inline constexpr const char *kHeaderV3  = "DOIPANCHOR 3";   // M72 写的，还能读
@@ -125,6 +126,9 @@ struct Line
     // M75：锚自己的前一行是谁 —— 每行锚把「上一行整行的摘要」记下来，锚就连成一条链
     bool          prevKnown    = false;
     std::string   prev;                  // 16 位小写十六进制：上一整行（含它的 MAC）的 sha256 前 8 字节
+    // M76：这份锚记的是「哪台机器记的那份账」—— 换台机器巡检，锚和账根本不该比
+    bool          machineKnown = false;
+    std::string   machine;               // 8 位小写十六进制（与历史行里的机器指纹同一个口径）
     std::string   mac;                   // 32 位十六进制
 };
 
@@ -161,6 +165,8 @@ inline std::string bodyOf (const Line &l)
         body += " " + std::to_string (l.bucketN) + " " + l.bucketSha;
     // M75：前一行是谁（P=）压在最后 —— 它是「上一整行」的摘要，与这一行自己的内容无关。
     if (l.prevKnown && !l.prev.empty ()) body += " P=" + l.prev;
+    // M76：机器指纹压在最后（P= 之后再一段），一样是「记下比较的前提」。
+    if (l.machineKnown && !l.machine.empty ()) body += " M=" + l.machine;
     return body;
 }
 
@@ -218,6 +224,21 @@ inline bool parseLine (const std::string &lineIn, Line &out, std::string &why, b
     if (f.empty () || f[0] != "A") return false;
     // M75：末段是 P=（前驱）就先摘下来 —— 它压在最后，摘掉之后剩下的段数
     // 与 M74 及更早完全一样（小账没有桶，也可能只有 12 段：窗口 + P=）。
+    // M76：末段是 M=（机器指纹）就先摘下来 —— 与 P= 一样压在最后（P= 之后）。
+    if (f.size () > 7 && f.back ().rfind ("M=", 0) == 0)
+    {
+        const std::string mt = f.back ().substr (2);
+        if (mt.size () != 8) { why = "机器指纹长度不对"; return true; }
+        for (char c : mt)
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            {
+                why = "机器指纹不是 8 位小写十六进制";
+                return true;
+            }
+        out.machine      = mt;
+        out.machineKnown = true;
+        f.pop_back ();
+    }
     if (f.size () > 7 && f.back ().rfind ("P=", 0) == 0)
     {
         const std::string pv = f.back ().substr (2);
@@ -405,6 +426,7 @@ inline std::string lineOf (const Line &l, const auth::Secret &key)
 struct Watch
 {
     std::size_t   lines       = 0;
+    std::size_t   ver         = 0;      // 头行自己说的版本（1..7）—— 「这份锚是第几版的格式」
     std::size_t   badLines    = 0;      // 根本读不懂的行（半行）
     std::size_t   badMac      = 0;      // MAC 不对（有密钥时才可能非 0）
     std::size_t   gap         = 0;      // 缺号
@@ -434,6 +456,9 @@ struct Watch
     bool          bucketSeen  = false;
     std::uint32_t bucketN     = 0;
     std::string   bucketSha;
+    // M76：最后一条**记了机器指纹**的锚行 —— 它说的是「这份锚对着哪份账记的」
+    bool          machineSeen = false;
+    std::string   machine;
     std::string   why;
 };
 
@@ -449,14 +474,16 @@ inline Watch watchOf (const std::string &text, const auth::Secret *key)
         if (first)
         {
             first = false;
-            if (line.rfind (kHeader, 0) == 0) continue;
-            if (line.rfind (kHeaderV5, 0) == 0) continue;   // M74 写的锚照样读
-            if (line.rfind (kHeaderV4, 0) == 0) continue;   // M73 写的锚照样读
-            if (line.rfind (kHeaderV3, 0) == 0) continue;   // M72 写的锚照样读
-            if (line.rfind (kHeaderV2, 0) == 0) continue;   // M71 写的锚照样读
-            if (line.rfind (kHeaderV1, 0) == 0) continue;   // M70 写的锚照样读
+            if (line.rfind (kHeader, 0) == 0)   { w.ver = 7; continue; }
+            if (line.rfind (kHeaderV6, 0) == 0) { w.ver = 6; continue; }   // M75 写的锚照样读
+            if (line.rfind (kHeaderV5, 0) == 0) { w.ver = 5; continue; }   // M74 写的锚照样读
+            if (line.rfind (kHeaderV4, 0) == 0) { w.ver = 4; continue; }   // M73 写的锚照样读
+            if (line.rfind (kHeaderV3, 0) == 0) { w.ver = 3; continue; }   // M72 写的锚照样读
+            if (line.rfind (kHeaderV2, 0) == 0) { w.ver = 2; continue; }   // M71 写的锚照样读
+            if (line.rfind (kHeaderV1, 0) == 0) { w.ver = 1; continue; }   // M70 写的锚照样读
             if (line.empty ()) continue;
-            w.why = "锚的头不是 " + std::string (kHeader) + "（也不是 " + kHeaderV5 + " / " +
+            w.why = "锚的头不是 " + std::string (kHeader) + "（也不是 " + kHeaderV6 + " / " +
+                    kHeaderV5 + " / " +
                     kHeaderV4 + " / " + kHeaderV3 + " / " + kHeaderV2 + " / " + kHeaderV1 + "）";
             ++w.badLines;
             continue;
@@ -524,6 +551,11 @@ inline Watch watchOf (const std::string &text, const auth::Secret *key)
             w.bucketN    = got[i].bucketN;
             w.bucketSha  = got[i].bucketSha;
         }
+        if (got[i].machineKnown)                   // 同上：取最后一条记过的
+        {
+            w.machineSeen = true;
+            w.machine     = got[i].machine;
+        }
     }
     w.lines = got.size ();
     if (!got.empty ()) w.lastLineSeq = got.back ().seq;
@@ -547,7 +579,8 @@ enum Code
     kWindowSet     = 11, // M73：窗口里该在的不在、不该在的冒出来了
     kBucketChanged = 12, // M74：窗口之外的老行（已固化的桶）内容变了
     kBucketSet     = 13, // M74：桶里少了一条，而且少的不是最底下那几桶
-    kAnchorLink    = 14  // M75：锚自己的链断了（中间那一行被删掉 / 换过）
+    kAnchorLink    = 14, // M75：锚自己的链断了（中间那一行被删掉 / 换过）
+    kAnchorForeign = 15  // M76：这份锚不是对着这份账记的（换台机器 / 拷错了），不比
 };
 
 // M72：调用方去账里「按序号认人」，结果放在这里。
@@ -588,9 +621,19 @@ inline Verdict audit (const Watch &w, bool nowDroppedKnown, std::uint64_t nowDro
                       const std::string &nowChain = std::string (),
                       const RowProbe &probe = RowProbe (),
                       const WindowProbe &win = WindowProbe (),
-                      const BucketProbe &buckets = BucketProbe ())
+                      const BucketProbe &buckets = BucketProbe (),
+                      const std::string &nowMachine = std::string ())
 {
     Verdict v;
+    // M76：先问「这份锚是不是对着这份账记的」—— 不是的话，后面那些数一个都不该拿来判。
+    // 换台机器巡检、把 A 的锚拷到 B，都会走到这里：不冤枉账，只说「这一趟没比」。
+    if (w.machineSeen && !nowMachine.empty () && w.machine != nowMachine)
+    {
+        v.code = kAnchorForeign;
+        v.why  = "锚上记的是 " + w.machine + " 记的那份账，这次读到的账是 " +
+                 nowMachine + " 记的";
+        return v;
+    }
     if (w.badMac > 0)
     {
         v.code = kTampered;
@@ -750,6 +793,7 @@ inline const char *codeWords (Code c)
     case kBucketChanged: return "窗口之外的老行被换过";
     case kBucketSet:     return "窗口之外的老行少了一条";
     case kAnchorLink:    return "锚自己断了（中间少了一行）";
+    case kAnchorForeign: return "锚不是这份账的";
     }
     return "?";
 }

@@ -130,7 +130,7 @@ p, key = sys.argv[1], bytes.fromhex(sys.argv[2])
 lines = open(p, encoding='utf-8').read().split('\n')
 out = []
 for l in lines:
-    if l.startswith('DOIPANCHOR 5') or l.startswith('DOIPANCHOR 6'):
+    if l.startswith('DOIPANCHOR 5') or l.startswith('DOIPANCHOR 6') or l.startswith('DOIPANCHOR 7'):
         out.append('DOIPANCHOR 4'); continue
     if l.startswith('A '):
         body = ' '.join(l.split(' MAC=')[0].split(' ')[:11])   # 只留到窗口指纹（= v4；桶号、桶链摘要、P= 都去掉）
@@ -152,8 +152,8 @@ A="$D/anchor.txt"
 echo "=== 段一：第一趟 → 建 v5 锚（多记「窗口之外那几桶」）==="
 # ============================================================================
 ck 0 "$(run_ck "$D" --key "$KEY" --runs-keep 500 --anchor "$A")" "第一趟 → 退 0"
-ck 1 "$(grep -cE '^DOIPANCHOR (5|6)$' "$A")" "★ 锚头行是 M74 起的版本"
-ck 1 "$(grep -cE '^A [0-9]{6} [0-9]{8} [0-9]+ [0-9]+ [0-9]+ [0-9]{8} [0-9a-f]{32} [0-9a-f]{8} [0-9a-f]{8} [0-9a-f]{32} [0-9]+ [0-9a-f]{32}( P=[0-9a-f]{16})? MAC=[0-9a-f]{32}$' "$A")" \
+ck 1 "$(grep -cE '^DOIPANCHOR (5|6|7)$' "$A")" "★ 锚头行是 M74 起的版本"
+ck 1 "$(grep -cE '^A [0-9]{6} [0-9]{8} [0-9]+ [0-9]+ [0-9]+ [0-9]{8} [0-9a-f]{32} [0-9a-f]{8} [0-9a-f]{8} [0-9a-f]{32} [0-9]+ [0-9a-f]{32}( P=[0-9a-f]{16})?( M=[0-9a-f]{8})? MAC=[0-9a-f]{32}$' "$A")" \
    "★ 锚行十三/十四段：… 窗口位图 + 窗口指纹 + 桶号 + 桶链摘要（+ P=）+ MAC"
 
 # ============================================================================
@@ -204,7 +204,7 @@ downgrade_v4 "$D6/anchor.txt"
 ck 0 "$(run_ck "$D6" --key "$KEY" --runs-keep 500 --anchor "$D6/anchor.txt")" \
    "老锚 + 没动过的账 → 退 0"
 ckhas "$D6/out" "还是 M73 的格式" "★ 明说这一趟比不了窗口之外的老行"
-ck 1 "$(grep -cE '^A .* P=[0-9a-f]{16} MAC=' "$D6/anchor.txt")" "这一趟起写的是 v6 行（带 P=）"
+ck 1 "$(grep -cE '^A .* P=[0-9a-f]{16}( M=[0-9a-f]{8})? MAC=' "$D6/anchor.txt")" "这一趟起写的是 v6 行（带 P=）"
 
 # ============================================================================
 echo "=== 段七：反证 —— 没动过的基线再跑一趟 ==="

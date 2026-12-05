@@ -964,6 +964,7 @@ int main (int argc, char **argv)
             bool                 anchorLinkOld = false;
             std::size_t          anchorLinkN   = 0;   // 锚一共几条 A 行（报告里点名字用）
             std::string          anchorText;         // M75：写下一行时要接在它后面
+            std::string          anchorMachine;      // M76：这份账是哪台机器记的（写锚时记下来）
             runledger::Verdict           ledgerVerdict;
             audit::RecordAgree recCheck;   // M48：两份记录的自洽校验（没有第二份就保持空）
             // M56：这份历史的「几点」该按哪个时区说 —— 头行记了就按它，没记就按本机现在这个。
@@ -1015,6 +1016,14 @@ int main (int argc, char **argv)
                             ++sigBadN;
                     }
                     if (sigBadN > 0) g_headSigBad = true;
+
+                    // M76：这份账是哪台机器记的 —— 就是「这一趟是谁在巡检」，用本机指纹。
+                    // ★ 不能拿账里最后一条 R 行的指纹：账是走过几台机器就混着几种指纹的，
+                    //   每趟巡检又都会把自己那一条追加进去 —— 那样锚和账永远差一台，天天喊 foreign。
+                    //   锚上记的是上一趟那台机器；这一趟是本机 —— 两者不一样才是「换手了」。
+                    // ★ 这件事与「有没有锚」无关：第一趟建锚也要记上，
+                    //   否则第一行永远空着 M=，下一次还得靠猜。
+                    anchorMachine = myTag;
 
                     // M70：外锚 —— 账在别处也记了一份。
                     // 锚只增不减（DROPPED、链上条数、最大序号都只会变大），
@@ -1072,14 +1081,18 @@ int main (int argc, char **argv)
                             if (anchorWatch.winSeen)
                                 windowOfRuns (runsPath, anchorWatch.winK, runanchor::kWindow,
                                               winProbe.bits, winProbe.digest);
+                            // M76：这一趟是谁在巡检（上面就算好了：本机指纹；空就是拿不到）
+                            const std::string histMachine = anchorMachine;
                             // M74：再按锚记下的「到第几桶」把那些桶重算一遍
                             runanchor::BucketProbe bucketProbe;
                             if (anchorWatch.bucketSeen)
                                 bucketsOfRuns (runsPath, anchorWatch.bucketN, bucketProbe);
+                            // M76：这份账是哪台机器记的（取最后一段，与「按最后那段比」同口径）
                             anchorVerdict = runanchor::audit (anchorWatch, runsLog.droppedKnown,
                                                               runsLog.dropped, rowsNow, maxSeqNow,
                                                               wallNow, chainOfRuns (runsPath),
-                                                              probe, winProbe, bucketProbe);
+                                                              probe, winProbe, bucketProbe,
+                                                              histMachine);
                             // 锚自己坏了（缺号/重号/回退）改的是「锚还能不能信」，
                             // 不是「账有没有问题」—— 出声，但不动退出码（M65 的老口径）。
                             if (anchorVerdict.code == runanchor::kDroppedLost ||
@@ -1230,6 +1243,12 @@ int main (int argc, char **argv)
                                     }
                                     // M75：接在上一行后面 —— 记下「上一整行的摘要」。
                                     // 中间被人删掉一行，下一行的 P= 就对不上了。
+                                    // M76：记下「这份锚对着哪份账」—— 换台机器巡检时才不用靠猜
+                                    if (!anchorMachine.empty ())
+                                    {
+                                        al.machineKnown = true;
+                                        al.machine      = anchorMachine;
+                                    }
                                     al.prevKnown = true;
                                     al.prev      = runanchor::prevForAppend (anchorText, anchorFresh);
                                     anchorWrote = appendAnchor (anchorPath, al, *key, anchorFresh,
@@ -1646,6 +1665,16 @@ int main (int argc, char **argv)
                                 else
                                     std::printf ("--- 外锚 ---\n  ★ 锚没建成：%s\n", anchorWhy.c_str ());
                             }
+                            else if (anchorVerdict.code == runanchor::kAnchorForeign)
+                            {
+                                std::printf ("--- 外锚（账在别处也记了一份）---\n");
+                                std::printf ("  · %s：%s\n",
+                                             runanchor::codeWords (runanchor::kAnchorForeign),
+                                             anchorVerdict.why.c_str ());
+                                std::printf ("  （换台机器巡检、或者把别处的锚拷过来，都会这样。"
+                                             "锚和账不是一对，比下去只会冤枉账 —— 这一趟没比。"
+                                             "这一趟新写的锚行记的是这份账的机器指纹）\n");
+                            }
                             else if (anchorLinkAt > 0 && anchorWatch.badMac == 0)
                             {
                                 std::printf ("--- 外锚（账在别处也记了一份）---\n");
@@ -1687,29 +1716,38 @@ int main (int argc, char **argv)
                                     std::printf ("  （锚只增不减，它记过的最大值就是下界。账变得比它小 ——"
                                                  " 不管是签名被抹掉了，还是改完又重签了一遍，都躲不过这一条）\n");
                             }
-                            else if (!anchorWatch.chainSeen && anchorWatch.lines > 0)
+                            // 按锚头自己说的版本说话（M76 起的口径）。
+                            // 别拿「哪个字段在」去猜格式：小账本来就省段（没满桶就没有桶段），
+                            // 拿字段猜会把一份 v7 的小账说成「还是 M73 的格式」。
+                            else if (anchorWatch.lines > 0 && anchorWatch.ver < 2)
                                 std::printf ("  （这份锚还是 M70 的格式，没记链指纹：删一行补一行这类改法，"
                                              "这一趟还看不出来。这一趟起按新格式记 —— "
                                              "头行的版本号不改，锚是追加写的，不为改版本号重写整份文件）\n");
-                            else if (anchorWatch.chainSeen && !anchorWatch.rowSeen &&
-                                     anchorWatch.lines > 0)
+                            else if (anchorWatch.lines > 0 && anchorWatch.ver < 3)
                                 std::printf ("  （这份锚还是 M71 的格式，没记「最后那一行是谁」："
                                              "删几行再补几行、条数一变，这一趟还看不出来。"
                                              "这一趟起按新格式记）\n");
-                            else if (anchorWatch.rowSeen && !anchorWatch.winSeen &&
-                                     anchorWatch.lines > 0)
+                            else if (anchorWatch.lines > 0 && anchorWatch.ver < 4)
                                 std::printf ("  （这份锚还是 M72 的格式，没记「序号窗口的指纹」："
                                              "删中间几行、末尾再补几行这类改法，这一趟还看不出来。"
                                              "这一趟起按新格式记）\n");
-                            else if (anchorWatch.winSeen && !anchorWatch.bucketSeen &&
-                                     anchorWatch.lines > 0)
+                            else if (anchorWatch.lines > 0 && anchorWatch.ver < 5)
                                 std::printf ("  （这份锚还是 M73 的格式，没记「窗口之外那几桶」："
                                              "比窗口还老的行被删被改，这一趟还看不出来。"
                                              "这一趟起按新格式记）\n");
-                            else if (anchorLinkOld && anchorWatch.lines > 0)
+                            else if (anchorWatch.lines > 0 &&
+                                     (anchorWatch.ver < 6 || anchorLinkOld))
                                 std::printf ("  （这份锚前面的行还是 M74 的格式，没记「上一行是谁」："
                                              "锚文件中间被删掉一行，这一趟还看不出来。"
                                              "这一趟起按新格式记 —— 头行版本号不改，锚是追加写的）\n");
+                            else if (anchorWatch.lines > 0 && anchorWatch.ver < 7)
+                                std::printf ("  （这份锚还是 M75 的格式，没记「是哪台机器记的那份账」："
+                                             "换台机器巡检时，这一趟只能照旧比 —— 比出来的话可能冤枉账。"
+                                             "这一趟起按新格式记）\n");
+                            else if (anchorWatch.lines > 0 && !anchorWatch.machineSeen)
+                                std::printf ("  （这份锚里还没有一行记着「是哪台机器记的那份账」"
+                                             "（账里没指纹，就记不下来）：换台机器巡检时只能照旧比。"
+                                             "等账里记了指纹，这一趟起就记上）\n");
                             else if (!anchorWrote && key == nullptr)
                                 std::printf ("  （这次没带密钥，锚没写 —— 锚行要 MAC，没 MAC 的锚谁都能改）\n");
                             else if (!anchorWrote)
