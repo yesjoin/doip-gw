@@ -218,6 +218,68 @@ int main ()
             "F11 后面的行没记指纹时，仍用前面最近那条记过的（连条数一起记住）");
     }
 
+    std::printf ("== G 最后那一行是谁（M72）==\n");
+    {
+        ra::Line l = mk (3, 100, 1764000180, 0, true, 5, 6);
+        l.chainKnown = true;
+        l.chain      = ra::chainDigest ({"R 1"});
+        l.rowKnown   = true;
+        l.row        = "a1b2c3d4";
+        const std::string s = ra::lineOf (l, kA);
+        ck (s.find (" a1b2c3d4 MAC=") != std::string::npos,
+            "G1 v3 行把「最后一行的指纹」写在链指纹后面、MAC 前面");
+        ra::Line    back;
+        std::string why;
+        bool        shaped = false;
+        ck (ra::parseLine (s, back, why, shaped) && back.rowKnown && back.row == "a1b2c3d4",
+            "G2 八段的行读得回来");
+    }
+    {
+        ra::Line l = mk (1, 1, 100, 0, true, 3, 3);
+        l.chainKnown = true;
+        l.chain      = ra::chainDigest ({"R 1"});
+        l.rowKnown   = true;
+        l.row        = "11112222";
+        const ra::Watch w = ra::watchOf (std::string (ra::kHeader) + "\n" + ra::lineOf (l, kA), &kA);
+        ck (w.rowSeen && w.rowSeq == 3 && w.rowSha == "11112222",
+            "G3 锚记住了「第 3 行、指纹 11112222」（序号就是锚行里的 maxSeq）");
+        ra::RowProbe p;
+        p.inWindow = true;
+        p.found    = true;
+        p.sha      = "11112222";
+        ck (ra::audit (w, true, 0, 4, 4, 100, "", p).code == ra::kAgree,
+            "G4 同一个序号、还是原来那一行 → 沉默（条数变了也比）");
+        p.sha = "99999999";
+        ck (ra::audit (w, true, 0, 4, 4, 100, "", p).code == ra::kRowChanged,
+            "G5 ★ 同序号换了内容 → 抓（M71 条数一变就不比，这一条照样比）");
+        ra::RowProbe q;
+        q.inWindow = true;
+        q.found    = false;
+        ck (ra::audit (w, true, 0, 4, 4, 100, "", q).code == ra::kRowGone,
+            "G6 ★ 同序号在窗口里找不到了 → 抓");
+        ra::RowProbe r;
+        r.inWindow = false;
+        ck (ra::audit (w, true, 0, 4, 4, 100, "", r).code == ra::kAgree,
+            "G7 那个序号已经滚出窗口 → 不比，不冤枉滚动");
+    }
+    {
+        ra::Line l = mk (1, 1, 100, 0, true, 3, 3);
+        l.chainKnown = true;
+        l.chain      = ra::chainDigest ({"R 1"});
+        const ra::Watch w = ra::watchOf (std::string (ra::kHeaderV2) + "\n" + ra::lineOf (l, kA), &kA);
+        ck (!w.rowSeen, "G8 M71 写的锚读得回来，但没有「最后那一行是谁」");
+        ra::RowProbe p;
+        p.inWindow = true;
+        p.found    = true;
+        p.sha      = "99999999";
+        ck (ra::audit (w, true, 0, 4, 4, 100, "", p).code == ra::kAgree, "G9 老锚不比这一项");
+    }
+    {
+        const ra::Line  l = mk (1, 1, 100, 0, true, 3, 3);
+        const ra::Watch w = ra::watchOf (std::string (ra::kHeaderV1) + "\n" + ra::lineOf (l, kA), &kA);
+        ck (w.lines == 1 && !w.chainSeen && !w.rowSeen, "G10 M70 的 v1 锚照样读（三个版本都认）");
+    }
+
     std::printf ("\n通过 %d 项，失败 %d 项\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -912,9 +912,30 @@ int main (int argc, char **argv)
                             std::uint32_t maxSeqNow = 0;
                             for (const audit::RunEntry &e : runsLog.entries)
                                 if (e.seq > maxSeqNow) maxSeqNow = e.seq;
+                            // M72：按序号把「锚记过的那一行」认回来。
+                            // 只认序号、不看条数 —— 条数一变 M71 就不比了，这一条照样问。
+                            runanchor::RowProbe probe;
+                            if (anchorWatch.rowSeen && !runsLog.entries.empty ())
+                            {
+                                const std::uint32_t oldest = runsLog.entries.front ().seq;
+                                const std::uint32_t newest = runsLog.entries.back ().seq;
+                                probe.inWindow = (anchorWatch.rowSeq >= oldest &&
+                                                  anchorWatch.rowSeq <= newest);
+                                if (probe.inWindow)
+                                    for (const audit::RunEntry &e : runsLog.entries)
+                                        if (e.seq == anchorWatch.rowSeq)
+                                        {
+                                            probe.found = true;
+                                            probe.sha   = Sha256::hex (Sha256::ofText (
+                                                            audit::runLineBodyVer (e, runsLog.ver)))
+                                                              .substr (0, 8);
+                                            break;
+                                        }
+                            }
                             anchorVerdict = runanchor::audit (anchorWatch, runsLog.droppedKnown,
                                                               runsLog.dropped, rowsNow, maxSeqNow,
-                                                              wallNow, chainOfRuns (runsPath));
+                                                              wallNow, chainOfRuns (runsPath),
+                                                              probe);
                             // 锚自己坏了（缺号/重号/回退）改的是「锚还能不能信」，
                             // 不是「账有没有问题」—— 出声，但不动退出码（M65 的老口径）。
                             if (anchorVerdict.code == runanchor::kDroppedLost ||
@@ -922,7 +943,9 @@ int main (int argc, char **argv)
                                 anchorVerdict.code == runanchor::kSeqLost ||
                                 anchorVerdict.code == runanchor::kTimeBack ||
                                 anchorVerdict.code == runanchor::kTampered ||
-                                anchorVerdict.code == runanchor::kChainChanged)
+                                anchorVerdict.code == runanchor::kChainChanged ||
+                                anchorVerdict.code == runanchor::kRowChanged ||
+                                anchorVerdict.code == runanchor::kRowGone)
                                 g_anchorBad = true;
                         }
                     }
@@ -1025,6 +1048,11 @@ int main (int argc, char **argv)
                                     // 必须等滚动做完再算 —— 滚动会重写文件，先算就记了个旧样子。
                                     al.chainKnown = true;
                                     al.chain      = chainOfRuns (runsPath);
+                                    // M72：再记「最后那一行是谁」—— 序号在 al.maxSeq 里，这里记它的行尾 sha。
+                                    al.rowKnown = true;
+                                    al.row      = Sha256::hex (Sha256::ofText (
+                                                     audit::runLineBodyVer (re, writeVer)))
+                                                 .substr (0, 8);
                                     anchorWrote = appendAnchor (anchorPath, al, *key, anchorFresh,
                                                                 anchorWhy);
                                 }
@@ -1448,6 +1476,11 @@ int main (int argc, char **argv)
                                     std::printf ("  （条数、序号、DROPPED 都没变，换的是内容 ——"
                                                  " 删一行补一行、或者原地改一行，M70 那三个数看不见。"
                                                  " 这一条只在条数没变时才比：追加和滚动都会让条数变，比了就误报）\n");
+                                else if (anchorVerdict.code == runanchor::kRowChanged ||
+                                         anchorVerdict.code == runanchor::kRowGone)
+                                    std::printf ("  （这一条按序号认人，不看条数：删几行、再补几行，"
+                                                 "条数一变 M71 就不比了，锚记过的那一行却还认得出来。"
+                                                 " 被滚出去的不算 —— 滚是从头上滚，序号比窗口还老就不问了）\n");
                                 else
                                     std::printf ("  （锚只增不减，它记过的最大值就是下界。账变得比它小 ——"
                                                  " 不管是签名被抹掉了，还是改完又重签了一遍，都躲不过这一条）\n");
@@ -1456,6 +1489,11 @@ int main (int argc, char **argv)
                                 std::printf ("  （这份锚还是 M70 的格式，没记链指纹：删一行补一行这类改法，"
                                              "这一趟还看不出来。这一趟起按新格式记 —— "
                                              "头行的版本号不改，锚是追加写的，不为改版本号重写整份文件）\n");
+                            else if (anchorWatch.chainSeen && !anchorWatch.rowSeen &&
+                                     anchorWatch.lines > 0)
+                                std::printf ("  （这份锚还是 M71 的格式，没记「最后那一行是谁」："
+                                             "删几行再补几行、条数一变，这一趟还看不出来。"
+                                             "这一趟起按新格式记）\n");
                             else if (!anchorWrote && key == nullptr)
                                 std::printf ("  （这次没带密钥，锚没写 —— 锚行要 MAC，没 MAC 的锚谁都能改）\n");
                             else if (!anchorWrote)
