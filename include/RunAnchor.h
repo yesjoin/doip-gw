@@ -27,12 +27,23 @@
 // 【锚自己也要能坏得明白】
 //   锚是追加写的小文件，一样会半行、会被手改、会被删中间几行。
 //   序号三种病（缺号 / 重号 / 回退）单独报，不混进「账对不上」里。
+//
+// 【M71：条数和序号都保住了，内容还是能被换】
+//   M70 只记了「DROPPED / 条数 / 最大序号」三个数。把一行删掉、再补一行、
+//   序号接得上 —— 三个数一个都没变小，M70 一句话不说。
+//   所以 M71 让锚再多记一个「这条链按顺序滚出来的指纹」：
+//       h0 = sha256("doip-chain|v1|")
+//       h  = sha256(h ‖ 每条数据行 ‖ "\n")   …… 按 .3 .2 .1 主文件 的顺序
+//   条数一样、指纹不一样 → 中间那几行的内容被动过。
+//   条数不一样就**不比**（追加是正常的、滚动也是正常的），这一点要说清，
+//   不然人会以为「没吭声 = 逐字节比过了」。
 // ============================================================================
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -43,9 +54,11 @@
 namespace doip {
 namespace runanchor {
 
-inline constexpr const char *kHeader = "DOIPANCHOR 1";
-inline constexpr const char *kMacTag = " MAC=";
-inline constexpr const char *kDomain = "doip-anchor|v1|";
+inline constexpr const char *kHeader    = "DOIPANCHOR 2";   // M71 写的版本
+inline constexpr const char *kHeaderV1  = "DOIPANCHOR 1";   // M70 写的，还能读
+inline constexpr const char *kMacTag    = " MAC=";
+inline constexpr const char *kDomain    = "doip-anchor|v1|";
+inline constexpr const char *kChainSeed = "doip-chain|v1|";  // 链指纹的域分离前缀
 
 struct Line
 {
@@ -56,13 +69,15 @@ struct Line
     std::uint64_t dropped      = 0;
     std::uint64_t rows         = 0;      // 链上 R 行总数（主 + 归档）
     std::uint32_t maxSeq       = 0;      // 账里最大的序号
+    bool          chainKnown   = false;  // M71：这一行有没有记链指纹（v1 锚没有）
+    std::string   chain;                 // 32 位十六进制：整条链按顺序滚出来的
     std::string   mac;                   // 32 位十六进制
 };
 
 // 「前面那一整段」：签的就是它，逐字节。
 inline std::string bodyOf (const Line &l)
 {
-    char buf[160];
+    char buf[192];
     if (l.droppedKnown)
         std::snprintf (buf, sizeof buf, "A %06u %08llu %llu %llu %llu %08u", l.seq,
                        static_cast<unsigned long long> (l.sec), static_cast<unsigned long long> (l.wall),
@@ -72,7 +87,23 @@ inline std::string bodyOf (const Line &l)
         std::snprintf (buf, sizeof buf, "A %06u %08llu %llu ? %llu %08u", l.seq,
                        static_cast<unsigned long long> (l.sec), static_cast<unsigned long long> (l.wall),
                        static_cast<unsigned long long> (l.rows), l.maxSeq);
-    return std::string (buf);
+    std::string body (buf);
+    if (l.chainKnown && !l.chain.empty ()) body += " " + l.chain;
+    return body;
+}
+
+// 把一串「数据行」按顺序滚成一个 32 位十六进制的指纹（M71）。
+// 空链也有指纹（种子的摘要）—— 「空」和「没记」是两件事。
+inline std::string chainDigest (const std::vector<std::string> &lines)
+{
+    Sha256 h;
+    h.update (kChainSeed, std::strlen (kChainSeed));
+    for (const std::string &ln : lines)
+    {
+        h.update (ln.data (), ln.size ());
+        h.update ("\n", 1);
+    }
+    return runstamp::hexOf (h.finish ());
 }
 
 inline std::string macOf (const auth::Secret &key, const std::string &body)
@@ -123,7 +154,9 @@ inline bool parseLine (const std::string &lineIn, Line &out, std::string &why, b
         }
     }
     if (f.empty () || f[0] != "A") return false;
-    if (f.size () != 7) { why = "A 行不是六段"; return true; }
+    // A + 六个字段 = M70 的 v1 行；再多一个 32 位十六进制 = M71 的 v2 行。
+    // 两个都收：老锚要能读，不然升级当天就等于「锚全坏了」。
+    if (f.size () != 7 && f.size () != 8) { why = "A 行不是六段（或七段）"; return true; }
 
     auto num = [] (const std::string &s, std::uint64_t &v) {
         if (s.empty ()) return false;
@@ -147,6 +180,14 @@ inline bool parseLine (const std::string &lineIn, Line &out, std::string &why, b
     if (!num (f[5], out.rows)) { why = "条数不是数"; return true; }
     if (!num (f[6], v)) { why = "最大序号不是数"; return true; }
     out.maxSeq = static_cast<std::uint32_t> (v);
+    if (f.size () == 8)
+    {
+        if (f[7].size () != runstamp::kSigLen) { why = "链指纹长度不对"; return true; }
+        for (char c : f[7])
+            if (!runstamp::isHex (c)) { why = "链指纹不是十六进制"; return true; }
+        out.chain      = f[7];
+        out.chainKnown = true;
+    }
     return true;
 }
 
@@ -166,6 +207,10 @@ struct Watch
     std::uint32_t maxSeq      = 0;
     std::uint32_t lastLineSeq = 0;      // 锚自己最后一行的序号（下一行接着往下编）
     std::uint64_t lastWall    = 0;
+    // M71：最后一条**记了链指纹**的锚行。条数一起收着 —— 比指纹只在条数相同时才成立。
+    bool          chainSeen   = false;
+    std::string   chain;
+    std::uint64_t chainRows   = 0;
     std::string   why;
 };
 
@@ -182,8 +227,9 @@ inline Watch watchOf (const std::string &text, const auth::Secret *key)
         {
             first = false;
             if (line.rfind (kHeader, 0) == 0) continue;
+            if (line.rfind (kHeaderV1, 0) == 0) continue;   // M70 写的锚照样读
             if (line.empty ()) continue;
-            w.why = "锚的头不是 " + std::string (kHeader);
+            w.why = "锚的头不是 " + std::string (kHeader) + "（也不是 " + kHeaderV1 + "）";
             ++w.badLines;
             continue;
         }
@@ -225,6 +271,12 @@ inline Watch watchOf (const std::string &text, const auth::Secret *key)
         if (got[i].rows > w.maxRows) w.maxRows = got[i].rows;
         if (got[i].maxSeq > w.maxSeq) w.maxSeq = got[i].maxSeq;
         if (got[i].wall > w.lastWall) w.lastWall = got[i].wall;
+        if (got[i].chainKnown)                     // 取最后一条，不是最大值（指纹没有大小）
+        {
+            w.chainSeen = true;
+            w.chain     = got[i].chain;
+            w.chainRows = got[i].rows;
+        }
     }
     w.lines = got.size ();
     if (!got.empty ()) w.lastLineSeq = got.back ().seq;
@@ -240,7 +292,8 @@ enum Code
     kSeqLost     = 3,   // 账里最大序号比锚见过的还小（行被删了）
     kTimeBack    = 4,   // 账里最后一条墙钟比锚记的还早（行被删了）
     kTampered    = 5,   // 锚自己的 MAC 不对
-    kAnchorBroken = 6   // 锚自己缺号 / 重号 / 回退
+    kAnchorBroken = 6,  // 锚自己缺号 / 重号 / 回退
+    kChainChanged = 7   // M71：条数一样，链上内容却换了（删一行补一行 / 原地改）
 };
 
 struct Verdict
@@ -250,7 +303,8 @@ struct Verdict
 };
 
 inline Verdict audit (const Watch &w, bool nowDroppedKnown, std::uint64_t nowDropped,
-                      std::uint64_t nowRows, std::uint32_t nowMaxSeq, std::uint64_t nowWall)
+                      std::uint64_t nowRows, std::uint32_t nowMaxSeq, std::uint64_t nowWall,
+                      const std::string &nowChain = std::string ())
 {
     Verdict v;
     if (w.badMac > 0)
@@ -293,6 +347,15 @@ inline Verdict audit (const Watch &w, bool nowDroppedKnown, std::uint64_t nowDro
         v.why  = "锚记的最后一次在 " + std::to_string (w.lastWall) + "，账里最后一条却更早";
         return v;
     }
+    // M71：条数、序号、DROPPED 三个数都对得上，但内容换了 —— M70 到这里就沉默了。
+    // 只在「条数一样」时比：追加和滚动都会让条数变，那是正常的事，比了就误报。
+    if (w.chainSeen && !nowChain.empty () && w.chainRows == nowRows && w.chain != nowChain)
+    {
+        v.code = kChainChanged;
+        v.why  = "条数还是 " + std::to_string (nowRows) + " 条，链上内容却和锚记的不一样（" +
+                 w.chain.substr (0, 8) + " ≠ " + nowChain.substr (0, 8) + "）";
+        return v;
+    }
     return v;
 }
 
@@ -307,6 +370,7 @@ inline const char *codeWords (Code c)
     case kTimeBack:     return "账里少了行（时间倒回去了）";
     case kTampered:     return "锚被改过";
     case kAnchorBroken: return "锚自己坏了";
+    case kChainChanged: return "账里的行被换过";
     }
     return "?";
 }

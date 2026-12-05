@@ -457,6 +457,35 @@ bool appendAnchor (const std::string &path, const runanchor::Line &l, const auth
     return ok;
 }
 
+// M71：把 .3 / .2 / .1 / 主文件 按「从旧到新」读成一串数据行（跳过各文件第一行的头），
+// 滚成一个指纹。只在两处用：写锚时记下来，下一趟巡检时重算一遍跟它对。
+//
+// 顺序按 .3 → .2 → .1 → 主文件：滚动是「主文件 → .1 → .2 → .3」，
+// 越靠后的号越旧。顺序本身不影响判真假（两边用同一把尺），但写清楚了才好对日志。
+std::string chainOfRuns (const std::string &runsPath)
+{
+    std::vector<std::string> lines;
+    const std::string        files[4] = {runsPath + ".3", runsPath + ".2", runsPath + ".1",
+                                  runsPath};
+    for (const std::string &f : files)
+    {
+        std::string text;
+        std::string why;
+        bool        exists = false;
+        if (!readTextFile (f, text, exists, why) || !exists) continue;
+        std::istringstream in (text);
+        std::string        line;
+        bool               first = true;
+        while (std::getline (in, line))
+        {
+            if (first) { first = false; continue; }   // 头行不参与：它记的是 DROPPED/时区
+            if (line.empty ()) continue;
+            lines.push_back (line);
+        }
+    }
+    return runanchor::chainDigest (lines);
+}
+
 }   // namespace
 
 int main (int argc, char **argv)
@@ -885,14 +914,15 @@ int main (int argc, char **argv)
                                 if (e.seq > maxSeqNow) maxSeqNow = e.seq;
                             anchorVerdict = runanchor::audit (anchorWatch, runsLog.droppedKnown,
                                                               runsLog.dropped, rowsNow, maxSeqNow,
-                                                              wallNow);
+                                                              wallNow, chainOfRuns (runsPath));
                             // 锚自己坏了（缺号/重号/回退）改的是「锚还能不能信」，
                             // 不是「账有没有问题」—— 出声，但不动退出码（M65 的老口径）。
                             if (anchorVerdict.code == runanchor::kDroppedLost ||
                                 anchorVerdict.code == runanchor::kRowsLost ||
                                 anchorVerdict.code == runanchor::kSeqLost ||
                                 anchorVerdict.code == runanchor::kTimeBack ||
-                                anchorVerdict.code == runanchor::kTampered)
+                                anchorVerdict.code == runanchor::kTampered ||
+                                anchorVerdict.code == runanchor::kChainChanged)
                                 g_anchorBad = true;
                         }
                     }
@@ -991,6 +1021,10 @@ int main (int argc, char **argv)
                                     for (int k = 1; k <= 3; ++k)
                                         al.rows += audit::runCountDataLines (runsPath + "." +
                                                                             std::to_string (k));
+                                    // M71：顺手记下「这一刻整条链的指纹」。
+                                    // 必须等滚动做完再算 —— 滚动会重写文件，先算就记了个旧样子。
+                                    al.chainKnown = true;
+                                    al.chain      = chainOfRuns (runsPath);
                                     anchorWrote = appendAnchor (anchorPath, al, *key, anchorFresh,
                                                                 anchorWhy);
                                 }
@@ -1410,9 +1444,18 @@ int main (int argc, char **argv)
                                 std::printf ("--- 外锚（账在别处也记了一份）---\n");
                                 std::printf ("  · %s：%s\n", runanchor::codeWords (anchorVerdict.code),
                                              anchorVerdict.why.c_str ());
-                                std::printf ("  （锚只增不减，它记过的最大值就是下界。账变得比它小 ——"
-                                             " 不管是签名被抹掉了，还是改完又重签了一遍，都躲不过这一条）\n");
+                                if (anchorVerdict.code == runanchor::kChainChanged)
+                                    std::printf ("  （条数、序号、DROPPED 都没变，换的是内容 ——"
+                                                 " 删一行补一行、或者原地改一行，M70 那三个数看不见。"
+                                                 " 这一条只在条数没变时才比：追加和滚动都会让条数变，比了就误报）\n");
+                                else
+                                    std::printf ("  （锚只增不减，它记过的最大值就是下界。账变得比它小 ——"
+                                                 " 不管是签名被抹掉了，还是改完又重签了一遍，都躲不过这一条）\n");
                             }
+                            else if (!anchorWatch.chainSeen && anchorWatch.lines > 0)
+                                std::printf ("  （这份锚还是 M70 的格式，没记链指纹：删一行补一行这类改法，"
+                                             "这一趟还看不出来。这一趟起按新格式记 —— "
+                                             "头行的版本号不改，锚是追加写的，不为改版本号重写整份文件）\n");
                             else if (!anchorWrote && key == nullptr)
                                 std::printf ("  （这次没带密钥，锚没写 —— 锚行要 MAC，没 MAC 的锚谁都能改）\n");
                             else if (!anchorWrote)

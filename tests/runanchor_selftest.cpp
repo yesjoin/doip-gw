@@ -171,6 +171,53 @@ int main ()
         ck (s.find (" MAC=") != std::string::npos, "E6 老锚行没有 MAC 字段也能读（读的时候不崩）");
     }
 
+    std::printf ("== F 链指纹（M71）==\n");
+    {
+        const std::vector<std::string> a{"R 1", "R 2"};
+        const std::vector<std::string> b{"R 1", "R 2"};
+        const std::vector<std::string> c{"R 1", "R 3"};
+        const std::vector<std::string> d{"R 2", "R 1"};
+        ck (ra::chainDigest (a) == ra::chainDigest (b), "F1 同样的行 → 同一个指纹（可复现）");
+        ck (ra::chainDigest (a) != ra::chainDigest (c), "F2 ★ 只改一行的内容 → 指纹就变");
+        ck (ra::chainDigest (a) != ra::chainDigest (d), "F3 ★ 行换了顺序 → 指纹也变（顺序算数）");
+        ck (ra::chainDigest ({}) .size () == 32, "F4 空链也有指纹（32 位），不是空串");
+    }
+    {
+        ra::Line l = mk (1, 1, 100, 0, true, 3, 3);
+        l.chainKnown = true;
+        l.chain      = ra::chainDigest ({"R 1", "R 2"});
+        const ra::Watch w = ra::watchOf (std::string (ra::kHeader) + "\n" + ra::lineOf (l, kA), &kA);
+        ck (ra::audit (w, true, 0, 3, 3, 100, ra::chainDigest ({"R 1", "R 9"})).code ==
+                ra::kChainChanged,
+            "F5 ★ 条数一样、内容被换 → 抓得住（M70 三个数一个都没变）");
+        ck (ra::audit (w, true, 0, 3, 3, 100, ra::chainDigest ({"R 1", "R 2"})).code == ra::kAgree,
+            "F6 一模一样 → 沉默");
+        ck (ra::audit (w, true, 0, 4, 4, 100, ra::chainDigest ({"R 1", "R 2", "R 3"})).code ==
+                ra::kAgree,
+            "F7 ★ 条数变了（多一行）→ 不比指纹，不误报追加");
+        ck (ra::audit (w, true, 0, 3, 3, 100, std::string ()).code == ra::kAgree,
+            "F8 这次算不出指纹就不比（缺失不等于坏）");
+    }
+    {
+        const ra::Line l = mk (1, 1, 100, 0, true, 3, 3);   // 不带链指纹 = M70 的写法
+        const ra::Watch w =
+            ra::watchOf (std::string (ra::kHeaderV1) + "\n" + ra::lineOf (l, kA), &kA);
+        ck (w.lines == 1 && !w.chainSeen, "F9 ★ M70 写的 v1 锚读得回来（升级当天不能等于「锚全坏了」）");
+        ck (ra::audit (w, true, 0, 3, 3, 100, ra::chainDigest ({"X"})).code == ra::kAgree,
+            "F10 老锚不比指纹（不拿「没记」当「对不上」）");
+    }
+    {
+        ra::Line l1 = mk (1, 1, 100, 0, true, 3, 3);
+        l1.chainKnown = true;
+        l1.chain      = ra::chainDigest ({"A"});
+        const ra::Line l2 = mk (2, 2, 200, 0, true, 3, 3);   // 后面这条没记
+        const ra::Watch w = ra::watchOf (std::string (ra::kHeader) + "\n" + ra::lineOf (l1, kA) +
+                                             ra::lineOf (l2, kA),
+                                         &kA);
+        ck (w.chainSeen && w.chain == ra::chainDigest ({"A"}) && w.chainRows == 3,
+            "F11 后面的行没记指纹时，仍用前面最近那条记过的（连条数一起记住）");
+    }
+
     std::printf ("\n通过 %d 项，失败 %d 项\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
