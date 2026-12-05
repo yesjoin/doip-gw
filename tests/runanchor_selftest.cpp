@@ -1,0 +1,176 @@
+// ============================================================================
+// runanchor_selftest.cpp —— M70：账在别处也记一份
+//
+// 这一套钉的是「锚怎么写、怎么读、怎么判」—— 不碰磁盘，纯算术 + 字符串。
+// 它错的时候不会崩：要么放过「账被改小」（该红的绿了），
+// 要么把「第一次用锚」当成「账被动过」（没改也天天喊）。
+//
+// 五组：A 写 / B 读 / C 判 / D 锚自己坏了 / E 边角，共 28 项。
+// ============================================================================
+#include <cstdio>
+#include <string>
+
+#include "RunAnchor.h"
+
+namespace ra = doip::runanchor;
+using doip::auth::Secret;
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define ck(cond, what)                                                                    \
+    do {                                                                                  \
+        if (cond) { ++g_pass; std::printf ("[ok ] %s\n", what); }                          \
+        else { ++g_fail; std::printf ("[FAIL] %s\n", what); }                              \
+    } while (0)
+
+static Secret keyA ()
+{
+    Secret k{};
+    for (std::size_t i = 0; i < k.size (); ++i) k[i] = static_cast<std::uint8_t> (i * 7 + 1);
+    return k;
+}
+
+static ra::Line mk (std::uint32_t seq, std::uint64_t sec, std::uint64_t wall, std::uint64_t dropped,
+                    bool known, std::uint64_t rows, std::uint32_t maxSeq)
+{
+    ra::Line l;
+    l.seq          = seq;
+    l.sec          = sec;
+    l.wall         = wall;
+    l.dropped      = dropped;
+    l.droppedKnown = known;
+    l.rows         = rows;
+    l.maxSeq       = maxSeq;
+    return l;
+}
+
+int main ()
+{
+    const Secret kA = keyA ();
+    const Secret kB = [] { Secret k{}; for (std::size_t i = 0; i < k.size (); ++i) k[i] = 9; return k; } ();
+
+    const ra::Line l1 = mk (1, 1000, 1764000000, 0, true, 3, 3);
+
+    std::printf ("== A 写 ==\n");
+    const std::string line1 = ra::lineOf (l1, kA);
+    ck (!line1.empty () && line1.back () == '\n', "A1 一行以换行结尾（追加写不粘行）");
+    ck (line1.find ("A 000001 00001000 1764000000 0 3 00000003") == 0, "A2 六段格式对（零填充）");
+    ck (line1.size () == ra::bodyOf (l1).size () + 5 + 32 + 1,
+        "A3 长度 = 前面那段 + 「 MAC=」+ 32 + 换行（定长，能当场看出半截行）");
+    {
+        ra::Line l2 = mk (2, 1060, 1764000060, 0, false, 4, 4);
+        const std::string s = ra::lineOf (l2, kA);
+        ck (s.find ("A 000002 00001060 1764000060 ? 4 00000004") == 0,
+            "A4 ★ 头行没记 DROPPED 时写 ?（不拿 0 冒充「没滚过」）");
+    }
+    ck (ra::lineOf (l1, kA) == line1, "A5 同一行签两次结果一样（可复现）");
+    ck (ra::lineOf (l1, kB) != line1, "A6 ★ 换一把密钥，MAC 就不一样（域分离真在起作用）");
+
+    std::printf ("== B 读 ==\n");
+    {
+        ra::Line l;
+        std::string why;
+        bool shaped = false;
+        const bool isA = ra::parseLine (line1, l, why, shaped);
+        ck (isA && why.empty () && shaped, "B1 写得规规矩矩的行读得回来");
+        ck (l.seq == 1 && l.sec == 1000 && l.wall == 1764000000 && l.droppedKnown && l.dropped == 0 &&
+                l.rows == 3 && l.maxSeq == 3,
+            "B2 六个字段一个不差");
+        ck (l.mac.size () == 32, "B3 MAC 是 32 位");
+    }
+    {
+        ra::Line l;
+        std::string why;
+        bool shaped = false;
+        ck (!ra::parseLine ("# 这是注释", l, why, shaped), "B4 不是 A 行 → 说不是，不硬塞");
+    }
+    {
+        ra::Line l;
+        std::string why;
+        bool shaped = false;
+        ck (ra::parseLine ("A 1 2", l, why, shaped) && !why.empty (), "B5 A 行少了几段 → 说写坏了");
+    }
+
+    std::printf ("== C 判 ==\n");
+    {
+        // 锚说见过 DROPPED=7、第 10 次；账现在只有 1
+        const ra::Watch w = ra::watchOf (std::string (ra::kHeader) + "\n" + ra::lineOf (mk (1, 1, 100, 7, true, 5, 10), kA), &kA);
+        const ra::Verdict v = ra::audit (w, true, 1, 5, 10, 100);
+        ck (v.code == ra::kDroppedLost, "C1 ★ 账被改小 → 抓得住（哪怕签名重算过）");
+        ck (v.why.find ("7") != std::string::npos, "C2 说清锚记的是几、现在读的是几");
+    }
+    {
+        const ra::Watch w = ra::watchOf (std::string (ra::kHeader) + "\n" + ra::lineOf (mk (1, 1, 100, 0, true, 9, 10), kA), &kA);
+        ck (ra::audit (w, true, 0, 6, 10, 100).code == ra::kRowsLost, "C3 ★ 链上条数变少 → 抓得住（行被删）");
+        ck (ra::audit (w, true, 0, 9, 8, 100).code == ra::kSeqLost, "C4 ★ 最大序号退回去 → 抓得住");
+        ck (ra::audit (w, true, 0, 9, 10, 50).code == ra::kTimeBack, "C5 ★ 最后一条墙钟比锚记的还早 → 抓得住");
+    }
+    {
+        const ra::Watch w = ra::watchOf (std::string (ra::kHeader) + "\n" + ra::lineOf (mk (1, 1, 100, 0, true, 3, 3), kA), &kA);
+        ck (ra::audit (w, true, 0, 4, 4, 200).code == ra::kAgree, "C6 ★ 一切正常 → 沉默（一致是默认）");
+        ck (ra::audit (w, false, 0, 4, 4, 200).code == ra::kAgree,
+            "C7 这次头行没记 DROPPED → 不比这一项（缺失不等于 0）");
+    }
+
+    std::printf ("== D 锚自己坏了 ==\n");
+    {
+        std::string bad = ra::lineOf (l1, kA);
+        const std::size_t p = bad.find (" MAC=") + 6;
+        bad[p] = (bad[p] == 'a') ? 'b' : 'a';
+        const ra::Watch w = ra::watchOf (std::string (ra::kHeader) + "\n" + bad, &kA);
+        ck (w.badMac == 1, "D1 ★ 锚被改一位 → MAC 对不上");
+        ck (ra::audit (w, true, 0, 3, 3, 100).code == ra::kTampered, "D2 ★ 判「锚被改过」，不当成账的问题");
+    }
+    {
+        const ra::Watch w = ra::watchOf (std::string (ra::kHeader) + "\n" + ra::lineOf (l1, kA), nullptr);
+        ck (w.badMac == 0 && w.lines == 1, "D3 没带密钥 → 只验形状，不判真伪（未验证 ≠ 坏）");
+    }
+    {
+        std::string t = std::string (ra::kHeader) + "\n";
+        t += ra::lineOf (mk (1, 1, 100, 0, true, 3, 3), kA);
+        t += ra::lineOf (mk (3, 2, 200, 0, true, 4, 4), kA);
+        const ra::Watch w = ra::watchOf (t, &kA);
+        ck (w.gap == 1, "D4 ★ 锚缺号 → 说锚自己被人删过行");
+        ck (ra::audit (w, true, 0, 4, 4, 200).code == ra::kAnchorBroken, "D5 判「锚自己坏了」，不混进「账不对」");
+    }
+    {
+        const ra::Watch w = ra::watchOf (std::string (ra::kHeader) + "\n" + "A 1 2 3\n", &kA);
+        ck (w.badLines == 1 && w.lines == 0, "D6 半行只丢那一行，不整份作废");
+    }
+
+    std::printf ("== E 边角 ==\n");
+    {
+        const ra::Watch w = ra::watchOf (std::string (ra::kHeader) + "\n", &kA);
+        ck (w.lines == 0 && w.badLines == 0, "E1 只有头行 → 空锚，不报错");
+    }
+    {
+        const ra::Watch w = ra::watchOf ("DOIPANCHOR 9\n", &kA);
+        ck (!w.why.empty (), "E2 版本不认识 → 说出来，不硬读");
+    }
+    {
+        ra::Line l = mk (1, 1, 100, 0, true, 3, 3);
+        const std::string s = ra::lineOf (l, kA) + "\r\n";
+        ra::Line         back;
+        std::string      why;
+        bool             shaped = false;
+        ck (ra::parseLine (s, back, why, shaped) && why.empty (), "E3 带 CRLF 也读得回来（Windows 来回拷过）");
+    }
+    {
+        const ra::Watch w = ra::watchOf (std::string (ra::kHeader) + "\n" + ra::lineOf (l1, kA) + ra::lineOf (l1, kA), &kA);
+        ck (w.dup == 1, "E4 同一行被复制一遍 → 重号（不是「两条一样的巡检」）");
+    }
+    {
+        // 墙钟 0（老文件没有墙钟）不参与时间比较
+        const ra::Watch w = ra::watchOf (std::string (ra::kHeader) + "\n" + ra::lineOf (mk (1, 1, 0, 0, true, 3, 3), kA), &kA);
+        ck (ra::audit (w, true, 0, 3, 3, 0).code == ra::kAgree, "E5 没有墙钟就不比时间（不拿 0 当 1970 年）");
+    }
+    {
+        const ra::Line  l = mk (2, 1, 100, 0, true, 3, 3);
+        const std::string s = ra::lineOf (l, kA);
+        ck (s.find (" MAC=") != std::string::npos, "E6 老锚行没有 MAC 字段也能读（读的时候不崩）");
+    }
+
+    std::printf ("\n通过 %d 项，失败 %d 项\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

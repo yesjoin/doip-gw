@@ -41,6 +41,18 @@ namespace audit
 inline constexpr std::int64_t kDriftSlack = 60;              // 60 秒内当表差，不算错
 inline constexpr std::int64_t kZoneMaxSec = 14 * 3600;       // 最东到最西也就 14 小时
 inline constexpr std::int64_t kZoneStep   = 15 * 60;         // 时区差都是 15 分钟的整数倍
+inline constexpr std::int64_t kDriftRound  = 60;               // M70：报告按分钟说，秒级抖动不改结论
+
+// skew 是「历史那次开机的基准」减「这一次的基准」。历史那条是 Δ 秒之前写的，
+// 所以 skew 天然比真实偏移小 Δ 秒：8 小时的偏移量出来是 7:59:58，
+// 按秒截断就变成「7 小时 59 分钟」，结论当场从「整时区」翻成「不是整时区」。
+// 报告本来只说到分钟，就该先取整到分钟再判 —— 否则 1 秒的抖动会改结论。
+inline std::int64_t roundNearMinute (std::int64_t s)
+{
+    const std::int64_t half = kDriftRound / 2;
+    if (s >= 0) return (s + half) / kDriftRound * kDriftRound;
+    return -(((-s) + half) / kDriftRound * kDriftRound);
+}
 
 struct Drift
 {
@@ -81,7 +93,8 @@ inline Drift scanZoneDrift (const RunLog &log, std::uint64_t nowWall, std::uint3
 
     d.known = true;
     d.at    = i;
-    d.skew  = bHist - bNow;
+    // M70：先取整到分钟再判、再报（理由见 roundNearMinute）
+    d.skew  = roundNearMinute (bHist - bNow);
 
     d.impossible = d.skew > kDriftSlack;
     if (d.impossible && d.skew % kZoneStep == 0 && d.skew <= kZoneMaxSec)

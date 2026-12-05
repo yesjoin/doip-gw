@@ -44,6 +44,13 @@ ckhas() {
     if grep -qF "$pat" "$file"; then PASS=$((PASS + 1)); printf '[ok ] %s\n' "$what"
     else FAIL=$((FAIL + 1)); printf '[FAIL] %s（没找到「%s」）\n' "$what" "$pat"; fi
 }
+# M70 顺手修的抖动：材料造在 T、巡检在 T+Δ，Δ 跨过一分钟边界就会差一分钟。
+# 断言写死「10 分钟」就会偶尔红 —— 这不是被测代码的问题，是断言没有余量。
+ckhasre() {
+    local file="$1" pat="$2" what="$3"
+    if grep -qE "$pat" "$file"; then PASS=$((PASS + 1)); printf '[ok ] %s\n' "$what"
+    else FAIL=$((FAIL + 1)); printf '[FAIL] %s（没找到 /%s/）\n' "$what" "$pat"; fi
+}
 cknot() {
     local file="$1" pat="$2" what="$3"
     if grep -qF "$pat" "$file"; then FAIL=$((FAIL + 1)); printf '[FAIL] %s（不该有「%s」）\n' "$what" "$pat"

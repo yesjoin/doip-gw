@@ -1,0 +1,315 @@
+#pragma once
+// ============================================================================
+// RunAnchor.h —— 账在别处也记一份（M70）
+//
+// 【M69 收尾时留下的两个洞】
+//   M69 给头行签了名，但那笔签名只解决「有写权限、没有密钥」的人：
+//     1) 整笔抹掉签名 → 判定成「没签」，跟 M68 之前的老文件分不出来；
+//     2) 有密钥的人改完数再重签一遍 → 验得过。
+//   还有一个 M68 就写下的：整份历史被换掉/清空，两条判据都不响。
+//   根子是同一件事：**判断用的材料，和要被判断的东西，躺在一起。**
+//
+// 【办法：锚】
+//   每趟巡检在另一个文件里追加一行，记下「这一趟我看到的账」：
+//       DOIPANCHOR 1
+//       A <序号> <秒> <墙钟> <DROPPED 或 ?> <链上条数> <最大序号> <MAC>
+//   锚是**只增不减**的：DROPPED 只会变大，链上条数 + 滚出去也只会变大，
+//   最大序号只会变大。所以「锚里出现过的最大值」是一个下界：
+//      账变得比锚见过的还小 → 不管签名在不在、重不重算，都是被改过。
+//
+// 【这只有在锚放到别处才有用】
+//   程序没有办法知道锚放在了哪、那地方的安全边界如何。所以：
+//     - 不给 --anchor 就完全不写锚（默认同目录 = 等于没锚，不制造虚假的安全感）
+//     - 锚行带 MAC（域 "doip-anchor|v1|"），改锚要密钥
+//     - 锚被整份删掉时，程序**分不出**「第一次用锚」和「锚被删了」——
+//       要说就说这两句，不挑一个当结论
+//
+// 【锚自己也要能坏得明白】
+//   锚是追加写的小文件，一样会半行、会被手改、会被删中间几行。
+//   序号三种病（缺号 / 重号 / 回退）单独报，不混进「账对不上」里。
+// ============================================================================
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "ActivationAuth.h"
+#include "RunStamp.h"
+
+namespace doip {
+namespace runanchor {
+
+inline constexpr const char *kHeader = "DOIPANCHOR 1";
+inline constexpr const char *kMacTag = " MAC=";
+inline constexpr const char *kDomain = "doip-anchor|v1|";
+
+struct Line
+{
+    std::uint32_t seq          = 0;
+    std::uint64_t sec          = 0;      // 这一趟的开机秒（与历史里那条同一个数）
+    std::uint64_t wall         = 0;      // 墙钟；0 = 记的时候还没有墙钟
+    bool          droppedKnown = false;  // 头行没记 DROPPED 时写 ?
+    std::uint64_t dropped      = 0;
+    std::uint64_t rows         = 0;      // 链上 R 行总数（主 + 归档）
+    std::uint32_t maxSeq       = 0;      // 账里最大的序号
+    std::string   mac;                   // 32 位十六进制
+};
+
+// 「前面那一整段」：签的就是它，逐字节。
+inline std::string bodyOf (const Line &l)
+{
+    char buf[160];
+    if (l.droppedKnown)
+        std::snprintf (buf, sizeof buf, "A %06u %08llu %llu %llu %llu %08u", l.seq,
+                       static_cast<unsigned long long> (l.sec), static_cast<unsigned long long> (l.wall),
+                       static_cast<unsigned long long> (l.dropped),
+                       static_cast<unsigned long long> (l.rows), l.maxSeq);
+    else
+        std::snprintf (buf, sizeof buf, "A %06u %08llu %llu ? %llu %08u", l.seq,
+                       static_cast<unsigned long long> (l.sec), static_cast<unsigned long long> (l.wall),
+                       static_cast<unsigned long long> (l.rows), l.maxSeq);
+    return std::string (buf);
+}
+
+inline std::string macOf (const auth::Secret &key, const std::string &body)
+{
+    const std::string msg = std::string (kDomain) + body;
+    const Sha256::Digest d =
+        auth::hmacSha256 (key.data (), key.size (), msg.data (), msg.size ());
+    return runstamp::hexOf (d);
+}
+
+inline std::string lineOf (const Line &l, const auth::Secret &key)
+{
+    const std::string body = bodyOf (l);
+    return body + kMacTag + macOf (key, body) + "\n";
+}
+
+// 拆一行。返回 false = 这一行根本不是 A 行（调用方自己决定怎么算）。
+// *why 只在「是 A 行但写坏了」时填。
+inline bool parseLine (const std::string &lineIn, Line &out, std::string &why, bool &macShaped)
+{
+    std::string line = lineIn;
+    while (!line.empty () && (line.back () == '\n' || line.back () == '\r' || line.back () == ' '))
+        line.pop_back ();
+
+    std::string body = line;
+    macShaped        = false;
+    const std::string tag = kMacTag;
+    const std::size_t p   = line.rfind (tag);
+    if (p != std::string::npos)
+    {
+        out.mac = line.substr (p + tag.size ());
+        body    = line.substr (0, p);
+        macShaped = (out.mac.size () == runstamp::kSigLen);
+        for (char c : out.mac)
+            if (!runstamp::isHex (c)) { macShaped = false; break; }
+    }
+
+    // A seq sec wall dropped rows maxSeq —— 六段
+    std::vector<std::string> f;
+    {
+        std::size_t i = 0;
+        while (i <= body.size ())
+        {
+            const std::size_t e = body.find (' ', i);
+            if (e == std::string::npos) { f.push_back (body.substr (i)); break; }
+            f.push_back (body.substr (i, e - i));
+            i = e + 1;
+        }
+    }
+    if (f.empty () || f[0] != "A") return false;
+    if (f.size () != 7) { why = "A 行不是六段"; return true; }
+
+    auto num = [] (const std::string &s, std::uint64_t &v) {
+        if (s.empty ()) return false;
+        for (char c : s)
+            if (c < '0' || c > '9') return false;
+        v = std::strtoull (s.c_str (), nullptr, 10);
+        return true;
+    };
+    std::uint64_t v = 0;
+    if (!num (f[1], v)) { why = "序号不是数"; return true; }
+    out.seq = static_cast<std::uint32_t> (v);
+    if (!num (f[2], out.sec)) { why = "秒不是数"; return true; }
+    if (!num (f[3], out.wall)) { why = "墙钟不是数"; return true; }
+    if (f[4] == "?")
+        out.droppedKnown = false;
+    else
+    {
+        if (!num (f[4], out.dropped)) { why = "DROPPED 不是数"; return true; }
+        out.droppedKnown = true;
+    }
+    if (!num (f[5], out.rows)) { why = "条数不是数"; return true; }
+    if (!num (f[6], v)) { why = "最大序号不是数"; return true; }
+    out.maxSeq = static_cast<std::uint32_t> (v);
+    return true;
+}
+
+// ---- 读整份锚 ----
+struct Watch
+{
+    std::size_t   lines       = 0;
+    std::size_t   badLines    = 0;      // 根本读不懂的行（半行）
+    std::size_t   badMac      = 0;      // MAC 不对（有密钥时才可能非 0）
+    std::size_t   gap         = 0;      // 缺号
+    std::size_t   dup         = 0;      // 重号
+    std::size_t   back        = 0;      // 回退
+    bool          anyMac      = false;  // 有多少行真的带了 MAC
+    std::uint64_t maxDropped  = 0;
+    bool          droppedSeen = false;
+    std::uint64_t maxRows     = 0;
+    std::uint32_t maxSeq      = 0;
+    std::uint32_t lastLineSeq = 0;      // 锚自己最后一行的序号（下一行接着往下编）
+    std::uint64_t lastWall    = 0;
+    std::string   why;
+};
+
+inline Watch watchOf (const std::string &text, const auth::Secret *key)
+{
+    Watch               w;
+    std::vector<Line>   got;
+    std::istringstream  in (text);
+    std::string         line;
+    bool                first = true;
+    while (std::getline (in, line))
+    {
+        if (first)
+        {
+            first = false;
+            if (line.rfind (kHeader, 0) == 0) continue;
+            if (line.empty ()) continue;
+            w.why = "锚的头不是 " + std::string (kHeader);
+            ++w.badLines;
+            continue;
+        }
+        if (line.empty ()) continue;
+        Line        l;
+        std::string why;
+        bool        macShaped = false;
+        const bool  isA       = parseLine (line, l, why, macShaped);
+        if (!isA) continue;                    // 别的行（比如将来的注释）不参与
+        if (!why.empty ()) { ++w.badLines; continue; }
+        if (macShaped)
+        {
+            w.anyMac = true;
+            if (key != nullptr && !runstamp::equal (l.mac, macOf (*key, bodyOf (l))))
+            {
+                ++w.badMac;
+                continue;                      // 算过的行不进统计
+            }
+        }
+        else if (key != nullptr)
+        {
+            ++w.badMac;                        // 缺 MAC / 形状不对：有密钥时就是坏
+            continue;
+        }
+        got.push_back (l);
+    }
+
+    // 序号三种病（M65 的扫描口径，这里只报不断案）
+    for (std::size_t i = 0; i < got.size (); ++i)
+    {
+        if (i > 0 && got[i].seq == got[i - 1].seq) ++w.dup;
+        if (i > 0 && got[i].seq < got[i - 1].seq) ++w.back;
+        if (i > 0 && got[i].seq > got[i - 1].seq + 1) ++w.gap;
+        if (got[i].droppedKnown)
+        {
+            w.droppedSeen = true;
+            if (got[i].dropped > w.maxDropped) w.maxDropped = got[i].dropped;
+        }
+        if (got[i].rows > w.maxRows) w.maxRows = got[i].rows;
+        if (got[i].maxSeq > w.maxSeq) w.maxSeq = got[i].maxSeq;
+        if (got[i].wall > w.lastWall) w.lastWall = got[i].wall;
+    }
+    w.lines = got.size ();
+    if (!got.empty ()) w.lastLineSeq = got.back ().seq;
+    return w;
+}
+
+// ---- 判 ----
+enum Code
+{
+    kAgree       = 0,   // 对得上（默认沉默）
+    kDroppedLost = 1,   // 账里的 DROPPED 比锚见过的还小
+    kRowsLost    = 2,   // 链上条数比锚见过的还少
+    kSeqLost     = 3,   // 账里最大序号比锚见过的还小（行被删了）
+    kTimeBack    = 4,   // 账里最后一条墙钟比锚记的还早（行被删了）
+    kTampered    = 5,   // 锚自己的 MAC 不对
+    kAnchorBroken = 6   // 锚自己缺号 / 重号 / 回退
+};
+
+struct Verdict
+{
+    Code        code = kAgree;
+    std::string why;
+};
+
+inline Verdict audit (const Watch &w, bool nowDroppedKnown, std::uint64_t nowDropped,
+                      std::uint64_t nowRows, std::uint32_t nowMaxSeq, std::uint64_t nowWall)
+{
+    Verdict v;
+    if (w.badMac > 0)
+    {
+        v.code = kTampered;
+        v.why  = std::to_string (w.badMac) + " 行锚被改过（MAC 对不上）";
+        return v;
+    }
+    if (w.gap > 0 || w.back > 0 || w.dup > 0)
+    {
+        v.code = kAnchorBroken;
+        v.why  = "锚自己的序号不对：缺号 " + std::to_string (w.gap) + " 处、重号 " +
+                std::to_string (w.dup) + " 处、回退 " + std::to_string (w.back) + " 处";
+        return v;
+    }
+    if (w.droppedSeen && nowDroppedKnown && w.maxDropped > nowDropped)
+    {
+        v.code = kDroppedLost;
+        v.why  = "锚里记过 DROPPED=" + std::to_string (w.maxDropped) + "，这次只读到 " +
+                std::to_string (nowDropped);
+        return v;
+    }
+    if (w.maxSeq > nowMaxSeq)
+    {
+        v.code = kSeqLost;
+        v.why  = "锚见过第 " + std::to_string (w.maxSeq) + " 次，账里最大只到 " +
+                std::to_string (nowMaxSeq);
+        return v;
+    }
+    if (w.maxRows > nowRows)
+    {
+        v.code = kRowsLost;
+        v.why  = "锚见过链上 " + std::to_string (w.maxRows) + " 条，这次只有 " +
+                std::to_string (nowRows);
+        return v;
+    }
+    if (w.lastWall > 0 && nowWall > 0 && w.lastWall > nowWall)
+    {
+        v.code = kTimeBack;
+        v.why  = "锚记的最后一次在 " + std::to_string (w.lastWall) + "，账里最后一条却更早";
+        return v;
+    }
+    return v;
+}
+
+inline const char *codeWords (Code c)
+{
+    switch (c)
+    {
+    case kAgree:        return "对得上";
+    case kDroppedLost:  return "账被改小了";
+    case kRowsLost:     return "账里少了行";
+    case kSeqLost:      return "账里少了行（序号退回去了）";
+    case kTimeBack:     return "账里少了行（时间倒回去了）";
+    case kTampered:     return "锚被改过";
+    case kAnchorBroken: return "锚自己坏了";
+    }
+    return "?";
+}
+
+}   // namespace runanchor
+}   // namespace doip

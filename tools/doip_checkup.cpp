@@ -20,6 +20,7 @@
 //   1 有"不通过"或"资料不全"
 //   2 一层都没给
 // ============================================================================
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -52,6 +53,8 @@
 #include "MachineTag.h"
 #include "RunLock.h"
 #include "RecSet.h"
+#include "RunStamp.h"
+#include "RunAnchor.h"
 
 using namespace doip;
 
@@ -109,6 +112,11 @@ void usage (const char *me)
         "                    默认 500；0 = 不归档（只增不减）。读的时候按 .N … .1 → 主文件接起来。\n"
         "                    滚出去（最旧那一级被删）的次数记在头行 DROPPED= 里，\n"
         "                    报告会说「一共几次」；没有这个字段就只能说「手上还有几次」。\n"
+        "      --anchor 文件（M70）：账在另一个文件里也记一份（每趟一行，只增不减）。\n"
+        "                    锚里的最大值是下界：账变得比它还小就是被改过 —— 签名抹掉了、\n"
+        "                    改完又重签一遍，都躲不过。★ 必须放到「改账的人碰不到的地方」\n"
+        "                    （另一个目录 / 另一台机器 / 只读介质）；放在同一个目录等于没锚。\n"
+        "                    没带 --key 就不写锚：没有 MAC 的锚谁都能改，写了只是给人安全感。\n"
         "                    ★ 为什么要锁：追加一行是「读最后一条 → 算序号 → 写」，\n"
         "                      两个人同时跑会写出同一个序号。锁是 <文件>.lock。\n"
         "                    ★ M64：--save 便条也锁。一趟要写两份记录时，两把锁\n"
@@ -387,6 +395,8 @@ volatile std::sig_atomic_t g_stop = 0;
 // M69：头行签名验不过。不改报告的结构，只在退出码上补一刀 ——
 // 「车有没有问题」和「文件有没有被动过」是两件事，但后者更硬，不能退 0 了事。
 bool g_headSigBad = false;
+// M70：外锚对不上（账比锚见过的还小）—— 同一条道理，账不可信就不能退 0。
+bool g_anchorBad = false;
 
 extern "C" void onStop (int)
 {
@@ -407,11 +417,51 @@ void sleepInterruptible (long ms)
     for (long left = ms; left > 0 && !g_stop; left -= 100) sleepShort (left < 100 ? left : 100);
 }
 
+// M70：把一份文本整个读进来。exists=false 不是错（第一次用锚）。
+bool readTextFile (const std::string &path, std::string &out, bool &exists, std::string &why)
+{
+    std::FILE *f = std::fopen (path.c_str (), "rb");
+    if (f == nullptr)
+    {
+        if (errno == ENOENT) { exists = false; return true; }
+        why = std::string ("打不开 ") + path + "（" + std::strerror (errno) + "）";
+        return false;
+    }
+    exists = true;
+    char        buf[4096];
+    std::size_t n = 0;
+    while ((n = std::fread (buf, 1, sizeof buf, f)) > 0) out.append (buf, n);
+    const bool ok = std::ferror (f) == 0;
+    std::fclose (f);
+    if (!ok) why = "读不动 " + path;
+    return ok;
+}
+
+// M70：锚是追加写的。fresh=true 时先写头行 —— 顺序反了，整份锚都读不出来。
+bool appendAnchor (const std::string &path, const runanchor::Line &l, const auth::Secret &key,
+                   bool fresh, std::string &why)
+{
+    std::FILE *f = std::fopen (path.c_str (), fresh ? "wb" : "ab");
+    if (f == nullptr)
+    {
+        why = std::string ("锚写不进去（打不开 ") + path + "：" + std::strerror (errno) + "）";
+        return false;
+    }
+    std::string out;
+    if (fresh) out = std::string (runanchor::kHeader) + "\n";
+    out += runanchor::lineOf (l, key);
+    const bool ok = std::fwrite (out.data (), 1, out.size (), f) == out.size () &&
+                    std::fflush (f) == 0;
+    std::fclose (f);
+    if (!ok) why = "锚写失败（" + path + "）";
+    return ok;
+}
+
 }   // namespace
 
 int main (int argc, char **argv)
 {
-    std::string ledgerPath, streamPath, keyHex, baselinePath, savePath, fleetPath, runsPath;
+    std::string ledgerPath, streamPath, keyHex, baselinePath, savePath, fleetPath, runsPath, anchorPath;
     std::vector<std::string> envelopePaths;
     bool quiet     = false;
     long watchSec  = 0;
@@ -494,6 +544,12 @@ int main (int argc, char **argv)
             runsKeep      = static_cast<std::size_t> (v);
             runsKeepGiven = true;
         }
+        else if (std::strcmp (a, "--anchor") == 0 && i + 1 < argc)
+        {
+            // M70：外锚 —— 同一个账，在另一个文件里也记一份。
+            // 只有放到「改账的人碰不到的地方」才有用，所以必须人明确指路径。
+            anchorPath = argv[++i];
+        }
         else if (std::strcmp (a, "--watch") == 0 && i + 1 < argc)
         {
             char         *end = nullptr;
@@ -568,6 +624,15 @@ int main (int argc, char **argv)
         std::fprintf (stderr,
                       "--runs-keep 只跟 --runs 一起用：它说的是「历史文件留多少条」，\n"
                       "  没有历史文件就没有东西要滚。\n");
+        return 2;
+    }
+
+    // M70：--anchor 记的是「这次巡检看到的历史」，没有历史就没什么可锚的。
+    if (!anchorPath.empty () && runsPath.empty ())
+    {
+        std::fprintf (stderr,
+                      "--anchor 只跟 --runs 一起用：它记的是「这次巡检看到的那份历史」，\n"
+                      "  没有 --runs 就没有账可锚。\n");
         return 2;
     }
 
@@ -734,6 +799,14 @@ int main (int argc, char **argv)
             bool                                ledgerChecked = false;
             std::size_t                         sigSeen = 0;   // M69：有几级头行带签名
             std::size_t                         sigBadN = 0;   // M69：其中几级验不过
+            // M70：外锚。anchorWrote 说的是「这一趟有没有真写下去」——
+            // 没带密钥就不写（无 MAC 的锚谁都能改，写它只是制造安全感）。
+            bool                 anchorFresh = false;   // 这次才第一次用锚（或者锚被删了）
+            bool                 anchorWrote = false;
+            std::string          anchorWhy;
+            std::string          anchorReadWhy;
+            runanchor::Watch     anchorWatch;
+            runanchor::Verdict   anchorVerdict;
             runledger::Verdict           ledgerVerdict;
             audit::RecordAgree recCheck;   // M48：两份记录的自洽校验（没有第二份就保持空）
             // M56：这份历史的「几点」该按哪个时区说 —— 头行记了就按它，没记就按本机现在这个。
@@ -785,6 +858,44 @@ int main (int argc, char **argv)
                             ++sigBadN;
                     }
                     if (sigBadN > 0) g_headSigBad = true;
+
+                    // M70：外锚 —— 账在别处也记了一份。
+                    // 锚只增不减（DROPPED、链上条数、最大序号都只会变大），
+                    // 所以「锚里出现过的最大值」是一个下界：账变得比它还小，就是被人动过 ——
+                    // 这条不依赖签名，所以「重算签名」「把签名抹掉」都躲不过。
+                    // ★ 必须在 append 之前比：这一趟写下去之后，账和锚都变新了。
+                    if (!anchorPath.empty ())
+                    {
+                        std::string aText;
+                        bool        aExists = false;
+                        if (!readTextFile (anchorPath, aText, aExists, anchorWhy))
+                            anchorReadWhy = anchorWhy;
+                        else if (!aExists)
+                            anchorFresh = true;
+                        else
+                        {
+                            anchorWatch = runanchor::watchOf (aText, key);
+                            std::uint64_t rowsNow = 0;
+                            for (const runledger::Level &l : runLevels) rowsNow += l.rows;
+                            std::uint64_t wallNow = runsLog.entries.empty ()
+                                                        ? 0
+                                                        : runsLog.entries.back ().wall;
+                            std::uint32_t maxSeqNow = 0;
+                            for (const audit::RunEntry &e : runsLog.entries)
+                                if (e.seq > maxSeqNow) maxSeqNow = e.seq;
+                            anchorVerdict = runanchor::audit (anchorWatch, runsLog.droppedKnown,
+                                                              runsLog.dropped, rowsNow, maxSeqNow,
+                                                              wallNow);
+                            // 锚自己坏了（缺号/重号/回退）改的是「锚还能不能信」，
+                            // 不是「账有没有问题」—— 出声，但不动退出码（M65 的老口径）。
+                            if (anchorVerdict.code == runanchor::kDroppedLost ||
+                                anchorVerdict.code == runanchor::kRowsLost ||
+                                anchorVerdict.code == runanchor::kSeqLost ||
+                                anchorVerdict.code == runanchor::kTimeBack ||
+                                anchorVerdict.code == runanchor::kTampered)
+                                g_anchorBad = true;
+                        }
+                    }
                     if (runsLog.zoneKnown) histZone = runsLog.zoneSec;
                     zoneSrc = runsLog.zoneKnown ? 0 : 2;
                     if (tzArgSec != audit::kZoneUnset)
@@ -862,6 +973,26 @@ int main (int argc, char **argv)
                                         runsLog.droppedKnown = true;
                                         runsLog.dropped      = droppedTotal;
                                     }
+                                }
+
+                                // M70：账写完了，锚追加一行 —— 记的是「现在这份账的样子」。
+                                // 没带密钥就不写：没有 MAC 的锚谁都能改，写它只会给人虚假的安全感。
+                                if (!anchorPath.empty () && key != nullptr)
+                                {
+                                    runanchor::Line al;
+                                    al.seq          = anchorWatch.lastLineSeq + 1;
+                                    al.sec          = re.sec;
+                                    al.wall         = re.wall;
+                                    al.droppedKnown = runsLog.droppedKnown;
+                                    al.dropped      = runsLog.dropped;
+                                    al.maxSeq       = re.seq;
+                                    // 链上条数按磁盘上的样子数：内存里的 entries 只留最近 64 条
+                                    al.rows = audit::runCountDataLines (runsPath);
+                                    for (int k = 1; k <= 3; ++k)
+                                        al.rows += audit::runCountDataLines (runsPath + "." +
+                                                                            std::to_string (k));
+                                    anchorWrote = appendAnchor (anchorPath, al, *key, anchorFresh,
+                                                                anchorWhy);
                                 }
                             }
                             else
@@ -1252,6 +1383,42 @@ int main (int argc, char **argv)
                             std::printf ("  （这一趟顺手把前面几条挪进了 %s.1：主文件到上限了。"
                                          "「连续几次」照数，不受影响）\n",
                                          runsPath.c_str ());
+                        // M70：外锚。只在「第一次用」「对不上」「写没成」时出声 ——
+                        // 一致是默认（M42 起的口径）。
+                        if (!anchorPath.empty ())
+                        {
+                            if (!anchorReadWhy.empty ())
+                                std::printf ("--- 外锚 ---\n  ★ 锚读不了：%s（这次没比 —— 不是「对得上」）\n",
+                                             anchorReadWhy.c_str ());
+                            else if (anchorFresh)
+                            {
+                                if (anchorWrote)
+                                    std::printf ("--- 外锚 ---\n"
+                                                 "  · 第一次用锚（或者锚被删了 —— 这两件事从磁盘上分不出来），"
+                                                 "这次建了一份：%s\n"
+                                                 "  （锚要和账分开放。放在同一个目录、同一个手能改的地方，等于没锚）\n",
+                                                 anchorPath.c_str ());
+                                else if (key == nullptr)
+                                    std::printf ("--- 外锚 ---\n"
+                                                 "  · 没有锚，这次也没建：没带密钥。没有 MAC 的锚谁都能改，"
+                                                 "写了只会让人更放心\n");
+                                else
+                                    std::printf ("--- 外锚 ---\n  ★ 锚没建成：%s\n", anchorWhy.c_str ());
+                            }
+                            else if (anchorVerdict.code != runanchor::kAgree)
+                            {
+                                std::printf ("--- 外锚（账在别处也记了一份）---\n");
+                                std::printf ("  · %s：%s\n", runanchor::codeWords (anchorVerdict.code),
+                                             anchorVerdict.why.c_str ());
+                                std::printf ("  （锚只增不减，它记过的最大值就是下界。账变得比它小 ——"
+                                             " 不管是签名被抹掉了，还是改完又重签了一遍，都躲不过这一条）\n");
+                            }
+                            else if (!anchorWrote && key == nullptr)
+                                std::printf ("  （这次没带密钥，锚没写 —— 锚行要 MAC，没 MAC 的锚谁都能改）\n");
+                            else if (!anchorWrote)
+                                std::printf ("  ★ 锚没写进去：%s（账这一趟写成了；锚落后一行，下次接上）\n",
+                                             anchorWhy.c_str ());
+                        }
                         if (rotateCount > 0 && key == nullptr && sigSeen > 0)
                             std::printf ("  （这次没带密钥，头行的签名撤掉了 —— "
                                          "滚动必然改 DROPPED，旧签名对不上。"
@@ -1400,7 +1567,7 @@ int main (int argc, char **argv)
             hasBefore = true;
             beforeOk  = true;
 
-            if (watchSec <= 0) { const int rc = fs.exitCode (); return rc != 0 ? rc : (g_headSigBad ? 1 : 0); }
+            if (watchSec <= 0) { const int rc = fs.exitCode (); return rc != 0 ? rc : ((g_headSigBad || g_anchorBad) ? 1 : 0); }
             if (g_stop) break;
             sleepInterruptible (watchSec * 1000L);
         }
@@ -1497,7 +1664,7 @@ int main (int argc, char **argv)
         printOutcome (o, p, speak);
         {
             const int rc = o.rep.exitCode ();
-            return rc != 0 ? rc : (g_headSigBad ? 1 : 0);
+            return rc != 0 ? rc : ((g_headSigBad || g_anchorBad) ? 1 : 0);
         }
     }
 
