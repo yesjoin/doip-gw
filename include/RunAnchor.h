@@ -90,7 +90,8 @@
 namespace doip {
 namespace runanchor {
 
-inline constexpr const char *kHeader    = "DOIPANCHOR 5";   // M74 写的版本
+inline constexpr const char *kHeader    = "DOIPANCHOR 6";   // M75 写的版本
+inline constexpr const char *kHeaderV5  = "DOIPANCHOR 5";   // M74 写的，还能读
 inline constexpr const char *kHeaderV4  = "DOIPANCHOR 4";   // M73 写的，还能读
 inline constexpr const char *kHeaderV3  = "DOIPANCHOR 3";   // M72 写的，还能读
 inline constexpr const char *kHeaderV2  = "DOIPANCHOR 2";   // M71 写的，还能读
@@ -121,6 +122,9 @@ struct Line
     bool          bucketKnown  = false;
     std::uint32_t bucketN      = 0;      // 已经完整的最后一桶（桶 b 装序号 (b-1)*32+1 … b*32）
     std::string   bucketSha;             // 桶 1..N 的摘要按顺序再滚一遍（32 位十六进制）
+    // M75：锚自己的前一行是谁 —— 每行锚把「上一行整行的摘要」记下来，锚就连成一条链
+    bool          prevKnown    = false;
+    std::string   prev;                  // 16 位小写十六进制：上一整行（含它的 MAC）的 sha256 前 8 字节
     std::string   mac;                   // 32 位十六进制
 };
 
@@ -155,35 +159,27 @@ inline std::string bodyOf (const Line &l)
     // M74：桶（到第几桶 + 桶链摘要）排在最末，依附在窗口之后。
     if (l.chainKnown && l.winKnown && !l.winSha.empty () && l.bucketKnown && !l.bucketSha.empty ())
         body += " " + std::to_string (l.bucketN) + " " + l.bucketSha;
+    // M75：前一行是谁（P=）压在最后 —— 它是「上一整行」的摘要，与这一行自己的内容无关。
+    if (l.prevKnown && !l.prev.empty ()) body += " P=" + l.prev;
     return body;
 }
 
-// 把一串「数据行」按顺序滚成一个 32 位十六进制的指纹（M71）。
-// 空链也有指纹（种子的摘要）—— 「空」和「没记」是两件事。
-inline std::string chainDigest (const std::vector<std::string> &lines)
+// M75：一行的摘要（16 位小写十六进制）。取整行原文，连它自己的 MAC 一起算 ——
+// 这样「换掉一行」必然换掉下一行记着的前驱，链就断了。
+inline std::string lineDigest (const std::string &rawLine)
 {
     Sha256 h;
-    h.update (kChainSeed, std::strlen (kChainSeed));
-    for (const std::string &ln : lines)
-    {
-        h.update (ln.data (), ln.size ());
-        h.update ("\n", 1);
-    }
-    return runstamp::hexOf (h.finish ());
+    h.update (rawLine.data (), rawLine.size ());
+    return runstamp::hexOf (h.finish ()).substr (0, 16);
 }
 
-inline std::string macOf (const auth::Secret &key, const std::string &body)
+// M75：第一行的前驱 —— 不是随便一个常量，是域分离过的种子摘要。
+inline std::string genesisPrev ()
 {
-    const std::string msg = std::string (kDomain) + body;
-    const Sha256::Digest d =
-        auth::hmacSha256 (key.data (), key.size (), msg.data (), msg.size ());
-    return runstamp::hexOf (d);
-}
-
-inline std::string lineOf (const Line &l, const auth::Secret &key)
-{
-    const std::string body = bodyOf (l);
-    return body + kMacTag + macOf (key, body) + "\n";
+    const char *seed = "doip-anchor|genesis|v1|";
+    Sha256      h;
+    h.update (seed, std::strlen (seed));
+    return runstamp::hexOf (h.finish ()).substr (0, 16);
 }
 
 // 拆一行。返回 false = 这一行根本不是 A 行（调用方自己决定怎么算）。
@@ -220,11 +216,27 @@ inline bool parseLine (const std::string &lineIn, Line &out, std::string &why, b
         }
     }
     if (f.empty () || f[0] != "A") return false;
+    // M75：末段是 P=（前驱）就先摘下来 —— 它压在最后，摘掉之后剩下的段数
+    // 与 M74 及更早完全一样（小账没有桶，也可能只有 12 段：窗口 + P=）。
+    if (f.size () > 7 && f.back ().rfind ("P=", 0) == 0)
+    {
+        const std::string pv = f.back ().substr (2);
+        if (pv.size () != 16) { why = "前驱摘要长度不对"; return true; }
+        for (char c : pv)
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            {
+                why = "前驱摘要不是 16 位小写十六进制";
+                return true;
+            }
+        out.prev      = pv;
+        out.prevKnown = true;
+        f.pop_back ();
+    }
     // A + 六段 = M70；+链指纹 = M71；+最后一行 = M72；+窗口（位图、指纹）= M73；
     // +桶（到第几桶、桶链摘要）= M74。五个都收：升级当天不能等于「锚全坏了」。
     if (f.size () < 7 || f.size () > 13 || f.size () == 10 || f.size () == 12)
     {
-        why = "A 行的段数不对（六到九段、十一段，或者十三段）";
+        why = "A 行的段数不对（六到九段、十一段，或者十三段；末段可以带 P=）";
         return true;
     }
 
@@ -271,7 +283,7 @@ inline bool parseLine (const std::string &lineIn, Line &out, std::string &why, b
         out.row      = f[8];
         out.rowKnown = true;
     }
-    if (f.size () == 11 || f.size () == 13)
+    if (f.size () >= 11)
     {
         // 位图：8 位十六进制 = 32 位，第 i 位 = 「第 K-31+i 行当时在不在」
         if (f[9].size () != 8) { why = "窗口位图长度不对"; return true; }
@@ -304,6 +316,89 @@ inline bool parseLine (const std::string &lineIn, Line &out, std::string &why, b
         out.bucketKnown = true;
     }
     return true;
+}
+
+// M75：读整份锚，验「每一行记的 P= 是不是真等于上一整行的摘要」。
+// 返回 0 = 连得上；否则返回第一条对不上的 A 行是第几条（从 1 数）。
+// anyOld = 文件里还有不带 P= 的老行（M74 及更早写的），那一段无从验，不算断。
+inline std::size_t checkAnchorLinks (const std::string &text, bool &anyOld)
+{
+    anyOld = false;
+    std::istringstream in (text);
+    std::string        line;
+    std::size_t        idx      = 0;   // 第几条 A 行
+    std::string        prevRaw;        // 上一整行的原文
+    bool               firstSeen = false;
+    while (std::getline (in, line))
+    {
+        if (!line.empty () && line.back () == '\r') line.pop_back ();
+        if (line.empty ()) continue;
+        if (!firstSeen)
+        {
+            firstSeen = true;
+            if (line.rfind ("DOIPANCHOR ", 0) == 0) continue;   // 头行
+        }
+        if (line.rfind ("A ", 0) != 0) continue;
+        ++idx;
+        Line        l;
+        std::string why;
+        bool        macShaped = false;
+        // 读不懂的 A 行不能悄悄跳过 —— 跳过就等于「这一行不存在」，
+        // 那正好是「删掉一行」想要的效果。算断。
+        if (!parseLine (line, l, why, macShaped) || !why.empty ()) return idx;
+        if (!l.prevKnown)
+        {
+            anyOld = true;             // 老格式：没有前驱记录
+            prevRaw = line;
+            continue;
+        }
+        const std::string want = prevRaw.empty () ? genesisPrev () : lineDigest (prevRaw);
+        if (l.prev != want) return idx;
+        prevRaw = line;
+    }
+    return 0;
+}
+
+// M75：写下一行之前，它的 P= 该填什么 —— 文件里最后一条非空行就是「上一行」。
+inline std::string prevForAppend (const std::string &text, bool fresh)
+{
+    if (fresh) return genesisPrev ();
+    std::size_t end = text.size ();
+    while (end > 0 && (text[end - 1] == '\n' || text[end - 1] == '\r' || text[end - 1] == ' ')) --end;
+    if (end == 0) return genesisPrev ();
+    std::size_t beg = text.rfind ('\n', end - 1);
+    beg = (beg == std::string::npos) ? 0 : beg + 1;
+    std::string last = text.substr (beg, end - beg);
+    if (last.rfind ("DOIPANCHOR ", 0) == 0) return genesisPrev ();   // 只有头行，等于空文件
+    return lineDigest (last);
+}
+
+// 把一串「数据行」按顺序滚成一个 32 位十六进制的指纹（M71）。
+// 空链也有指纹（种子的摘要）—— 「空」和「没记」是两件事。
+inline std::string chainDigest (const std::vector<std::string> &lines)
+{
+    Sha256 h;
+    h.update (kChainSeed, std::strlen (kChainSeed));
+    for (const std::string &ln : lines)
+    {
+        h.update (ln.data (), ln.size ());
+        h.update ("\n", 1);
+    }
+    return runstamp::hexOf (h.finish ());
+}
+
+inline std::string macOf (const auth::Secret &key, const std::string &body)
+{
+    const std::string msg = std::string (kDomain) + body;
+    const Sha256::Digest d =
+        auth::hmacSha256 (key.data (), key.size (), msg.data (), msg.size ());
+    return runstamp::hexOf (d);
+}
+
+inline std::string lineOf (const Line &l, const auth::Secret &key)
+{
+    const std::string body = bodyOf (l);
+    return body + kMacTag + macOf (key, body) + "\n";
 }
 
 // ---- 读整份锚 ----
@@ -355,13 +450,14 @@ inline Watch watchOf (const std::string &text, const auth::Secret *key)
         {
             first = false;
             if (line.rfind (kHeader, 0) == 0) continue;
+            if (line.rfind (kHeaderV5, 0) == 0) continue;   // M74 写的锚照样读
             if (line.rfind (kHeaderV4, 0) == 0) continue;   // M73 写的锚照样读
             if (line.rfind (kHeaderV3, 0) == 0) continue;   // M72 写的锚照样读
             if (line.rfind (kHeaderV2, 0) == 0) continue;   // M71 写的锚照样读
             if (line.rfind (kHeaderV1, 0) == 0) continue;   // M70 写的锚照样读
             if (line.empty ()) continue;
-            w.why = "锚的头不是 " + std::string (kHeader) + "（也不是 " + kHeaderV4 + " / " +
-                    kHeaderV3 + " / " + kHeaderV2 + " / " + kHeaderV1 + "）";
+            w.why = "锚的头不是 " + std::string (kHeader) + "（也不是 " + kHeaderV5 + " / " +
+                    kHeaderV4 + " / " + kHeaderV3 + " / " + kHeaderV2 + " / " + kHeaderV1 + "）";
             ++w.badLines;
             continue;
         }
@@ -450,7 +546,8 @@ enum Code
     kWindowChanged = 10, // M73：同一批序号还在、条数也一样，内容却换了
     kWindowSet     = 11, // M73：窗口里该在的不在、不该在的冒出来了
     kBucketChanged = 12, // M74：窗口之外的老行（已固化的桶）内容变了
-    kBucketSet     = 13  // M74：桶里少了一条，而且少的不是最底下那几桶
+    kBucketSet     = 13, // M74：桶里少了一条，而且少的不是最底下那几桶
+    kAnchorLink    = 14  // M75：锚自己的链断了（中间那一行被删掉 / 换过）
 };
 
 // M72：调用方去账里「按序号认人」，结果放在这里。
@@ -652,6 +749,7 @@ inline const char *codeWords (Code c)
     case kWindowSet:     return "窗口里该在的行不见了（或者多出来了）";
     case kBucketChanged: return "窗口之外的老行被换过";
     case kBucketSet:     return "窗口之外的老行少了一条";
+    case kAnchorLink:    return "锚自己断了（中间少了一行）";
     }
     return "?";
 }

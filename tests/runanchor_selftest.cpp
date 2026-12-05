@@ -411,6 +411,92 @@ int main ()
         ck (v1.lines == 1 && !v1.bucketSeen, "I10 M70 的 v1 锚照样读（五个版本都认）");
     }
 
+    std::printf ("== J 锚自己的链（M75）==\n");
+    {
+        ra::Line l = mk (1, 100, 1764000000, 0, true, 40, 40);
+        l.chainKnown = true;
+        l.chain      = ra::chainDigest ({"R 1"});
+        l.rowKnown   = true;
+        l.row        = "a1b2c3d4";
+        l.winKnown   = true;
+        l.winBits    = 0xFFFFFFFFu;
+        l.winSha     = ra::chainDigest ({"R 9", "R 40"});
+        l.bucketKnown = true;
+        l.bucketN     = 1;
+        l.bucketSha   = ra::chainDigest ({"B1 x"});
+        l.prevKnown   = true;
+        l.prev        = ra::genesisPrev ();
+        const std::string s = ra::lineOf (l, kA);
+        ck (s.find (" P=" + l.prev + " MAC=") != std::string::npos,
+            "J1 v6 行把「上一行是谁」写在桶之后、MAC 之前（P= 压在最末）");
+        ra::Line    back;
+        std::string why;
+        bool        shaped = false;
+        ck (ra::parseLine (s, back, why, shaped) && back.prevKnown && back.prev == l.prev,
+            "J2 十四段的行读得回来");
+        // 第二行：接在第一行后面
+        ra::Line l2 = mk (2, 110, 1764000100, 0, true, 41, 41);
+        l2.chainKnown = true;
+        l2.chain      = ra::chainDigest ({"R 1", "R 41"});
+        l2.rowKnown   = true;
+        l2.row        = "b2c3d4e5";
+        l2.winKnown   = true;
+        l2.winBits    = 0xFFFFFFFFu;
+        l2.winSha     = ra::chainDigest ({"R 9", "R 40"});
+        l2.bucketKnown = true;
+        l2.bucketN     = 1;
+        l2.bucketSha   = ra::chainDigest ({"B1 x"});
+        l2.prevKnown  = true;
+        l2.prev       = ra::lineDigest (std::string (s).substr (0, s.size () - 1));   // 去掉换行再摘要
+        ra::Line l3 = l2;
+        l3.seq  = 3;
+        l3.prev = ra::lineDigest (ra::lineOf (l2, kA).substr (0, ra::lineOf (l2, kA).size () - 1));
+        const std::string text = std::string (ra::kHeader) + "\n" + s + ra::lineOf (l2, kA) +
+                                 ra::lineOf (l3, kA);
+        bool anyOld = true;
+        ck (ra::checkAnchorLinks (text, anyOld) == 0 && !anyOld,
+            "J3 三行接得上 → 链完整");
+        ra::Line      f2;
+        (void) f2;
+        bool          old2 = true;
+        ck (ra::checkAnchorLinks (std::string (ra::kHeader) + "\n" + s, old2) == 0 && !old2,
+            "J4 只有一行 → 对的是种子（第一行的前驱不是随便一个常量）");
+        // 删掉中间那一行：第 3 行记的前驱就对不上第 1 行了
+        std::size_t bad = ra::checkAnchorLinks (std::string (ra::kHeader) + "\n" + s +
+                                                    ra::lineOf (l3, kA),
+                                                anyOld);
+        ck (bad == 2, "J5 ★ 删掉中间一行 → 第 2 行（原来的第 3 行）对不上，链断了");
+        // 两行对调
+        std::size_t badSwap = ra::checkAnchorLinks (std::string (ra::kHeader) + "\n" +
+                                                        ra::lineOf (l3, kA) + s,
+                                                    anyOld);
+        ck (badSwap == 1, "J6 ★ 两行对调 → 第一行记的前驱就不再是种子");
+        (void) f2;
+        // 老格式（v5，没有 P=）还能读，且不算断
+        ra::Line old = l;
+        old.prevKnown = false;
+        const std::string oldLine = ra::lineOf (old, kA);
+        bool              oldMix  = false;
+        const std::size_t mixed =
+            ra::checkAnchorLinks (std::string (ra::kHeaderV5) + "\n" + oldLine, oldMix);
+        ck (mixed == 0 && oldMix, "J7 M74 写的 v5 行没有前驱 → 不算断，只是说「老格式」");
+        // 接着老行往后写：P= 对的是那一整行
+        ra::Line l2b = l2;
+        l2b.prev     = ra::lineDigest (oldLine.substr (0, oldLine.size () - 1));
+        bool              mixOld = false;
+        const std::size_t ok2    = ra::checkAnchorLinks (std::string (ra::kHeader) + "\n" + oldLine +
+                                                             ra::lineOf (l2b, kA),
+                                                         mixOld);
+        ck (ok2 == 0, "J8 老行后面接新行 → 新行记的前驱就是那一整行，接得上");
+        // 只有头行：等于空文件，第一行对种子
+        ck (ra::prevForAppend (std::string (ra::kHeader) + "\n", false) == ra::genesisPrev (),
+            "J9 锚里只有头行 → 下一行的前驱还是种子");
+        // 写下一行时接的是磁盘上最后那一行（不是内存里记的那条）
+        ck (ra::prevForAppend (text, false) ==
+                ra::lineDigest (ra::lineOf (l3, kA).substr (0, ra::lineOf (l3, kA).size () - 1)),
+            "J10 写完三行 → 下一行的前驱是最后那一行");
+    }
+
     std::printf ("\n通过 %d 项，失败 %d 项\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

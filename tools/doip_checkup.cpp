@@ -959,6 +959,11 @@ int main (int argc, char **argv)
             std::string          anchorReadWhy;
             runanchor::Watch     anchorWatch;
             runanchor::Verdict   anchorVerdict;
+            // M75：锚自己的链 —— 第几条对不上前一行（0 = 连得上）；还有没有老格式的行
+            std::size_t          anchorLinkAt  = 0;
+            bool                 anchorLinkOld = false;
+            std::size_t          anchorLinkN   = 0;   // 锚一共几条 A 行（报告里点名字用）
+            std::string          anchorText;         // M75：写下一行时要接在它后面
             runledger::Verdict           ledgerVerdict;
             audit::RecordAgree recCheck;   // M48：两份记录的自洽校验（没有第二份就保持空）
             // M56：这份历史的「几点」该按哪个时区说 —— 头行记了就按它，没记就按本机现在这个。
@@ -1027,6 +1032,13 @@ int main (int argc, char **argv)
                         else
                         {
                             anchorWatch = runanchor::watchOf (aText, key);
+                            anchorText  = aText;   // M75：写下一行时按它的最后一行接链
+                            // M75：锚自己是不是一条连得上的链。
+                            // 只验「每一行记的 P= 等不等于上一整行的摘要」—— 与账无关，
+                            // 所以哪怕账一条没动，锚中间少了一行也照样说得出来。
+                            anchorLinkAt  = runanchor::checkAnchorLinks (aText, anchorLinkOld);
+                            anchorLinkN   = anchorWatch.lines;
+                            if (anchorLinkAt > 0) g_anchorBad = true;
                             std::uint64_t rowsNow = 0;
                             for (const runledger::Level &l : runLevels) rowsNow += l.rows;
                             std::uint64_t wallNow = runsLog.entries.empty ()
@@ -1216,6 +1228,10 @@ int main (int argc, char **argv)
                                             al.bucketSha   = bp.digest;
                                         }
                                     }
+                                    // M75：接在上一行后面 —— 记下「上一整行的摘要」。
+                                    // 中间被人删掉一行，下一行的 P= 就对不上了。
+                                    al.prevKnown = true;
+                                    al.prev      = runanchor::prevForAppend (anchorText, anchorFresh);
                                     anchorWrote = appendAnchor (anchorPath, al, *key, anchorFresh,
                                                                 anchorWhy);
                                 }
@@ -1630,6 +1646,18 @@ int main (int argc, char **argv)
                                 else
                                     std::printf ("--- 外锚 ---\n  ★ 锚没建成：%s\n", anchorWhy.c_str ());
                             }
+                            else if (anchorLinkAt > 0 && anchorWatch.badMac == 0)
+                            {
+                                std::printf ("--- 外锚（账在别处也记了一份）---\n");
+                                std::printf ("  · %s：第 %zu 行记的「上一行」对不上 —— "
+                                             "它前面那一段被删掉过\n",
+                                             runanchor::codeWords (runanchor::kAnchorLink),
+                                             anchorLinkAt);
+                                std::printf ("  （锚行一条一条都 MAC 过，改一行会被抓；可整行删掉一行，"
+                                             "剩下的行各自还是好的。所以每行再记一个「上一整行是谁」——"
+                                             " 锚就连成一条链，中间缺一段就接不上。锚里现在 %zu 条）\n",
+                                             anchorLinkN);
+                            }
                             else if (anchorVerdict.code != runanchor::kAgree)
                             {
                                 std::printf ("--- 外锚（账在别处也记了一份）---\n");
@@ -1678,6 +1706,10 @@ int main (int argc, char **argv)
                                 std::printf ("  （这份锚还是 M73 的格式，没记「窗口之外那几桶」："
                                              "比窗口还老的行被删被改，这一趟还看不出来。"
                                              "这一趟起按新格式记）\n");
+                            else if (anchorLinkOld && anchorWatch.lines > 0)
+                                std::printf ("  （这份锚前面的行还是 M74 的格式，没记「上一行是谁」："
+                                             "锚文件中间被删掉一行，这一趟还看不出来。"
+                                             "这一趟起按新格式记 —— 头行版本号不改，锚是追加写的）\n");
                             else if (!anchorWrote && key == nullptr)
                                 std::printf ("  （这次没带密钥，锚没写 —— 锚行要 MAC，没 MAC 的锚谁都能改）\n");
                             else if (!anchorWrote)
