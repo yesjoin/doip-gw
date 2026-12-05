@@ -1,7 +1,7 @@
 // ============================================================================
 // checkruns_selftest.cpp —— M45：巡检历史（这台是第一次坏，还是坏了三天）
 //
-// 分九组，共 83 项：
+// 分十组，共 96 项：
 //   A 行格式与往返（9）
 //   B 一行坏了只丢那一行（8）
 //   C 整份：头行、序号、缺号（9）
@@ -11,6 +11,7 @@
 //   G 与车队接口（5）
 //   H 上次变是什么时候（9，M50）
 //   I 墙钟（8，M53）
+//   J 锚行数（13，M77）
 // ============================================================================
 #include <cstdio>
 #include <string>
@@ -334,6 +335,91 @@ int main ()
         ck (runParse ("DOIPRUNS 2\n" + line, v2, w) && v2.v2 && v2.hasWall (),
             "I7 v2 文件 hasWall 为真");
         ck (!v1.hasWall (), "I8 ★ v1 文件 hasWall 为假（这才是「说不说几点」的开关）");
+    }
+
+    std::printf ("== J 锚行数（v4 格式，M77）==\n");
+    {
+        RunEntry e = run (9, 1234, {{"车A", "020"}});
+        e.wall            = 1764512400ull;
+        e.machineTag      = "0904960e";
+        e.anchorSeenKnown = true;
+        e.anchorSeen      = 42;
+        const std::string raw  = runLineTextVer (e, 4);
+        const std::string line = raw.substr (0, raw.size () - 1);
+        ck (line.rfind ("R 0009 00001234 1764512400 0904960e AN=000042 车A:020 ", 0) == 0,
+            "J1 ★ v4 行：机器指纹后面是 AN=<六位>，再后面才是车状态");
+        RunEntry back;
+        std::string w;
+        ck (runParseLineVer (line, back, w, 4), "J2 v4 行读得回来：" + w);
+        ck (back.anchorSeenKnown && back.anchorSeen == 42, "J3 ★ 锚行数原样回来");
+
+        RunEntry u = e;   // 没记锚行数
+        u.anchorSeenKnown = false;
+        u.anchorSeen      = 0;
+        RunEntry uback;
+        ck (runParseLineVer (runLineTextVer (u, 4).substr (0, runLineTextVer (u, 4).size () - 1),
+                             uback, w, 4) &&
+                !uback.anchorSeenKnown,
+            "J4 AN=- 读成「没记」，不是 0 行");
+
+        RunEntry v3 = run (1, 100, {{"车A", "000"}});
+        v3.machineTag = "0904960e";
+        RunEntry v3back;
+        ck (runParseLineVer (runLineTextVer (v3, 3).substr (0, runLineTextVer (v3, 3).size () - 1),
+                             v3back, w, 3) &&
+                !v3back.anchorSeenKnown,
+            "J5 ★ v3 老行读回来「没记锚行数」（老账不假装知道）");
+
+        Head        h;
+        ck (parseHeadFull ("DOIPRUNS 4 TZ=28800", h, w) && h.ver == 4 && h.zoneKnown,
+            "J6 头行 DOIPRUNS 4 认得，TZ 照样在");
+
+        RunLog log;
+        ck (runParse ("DOIPRUNS 4\n" + runLineTextVer (e, 4), log, w) && log.ver == 4,
+            "J7 v4 文件读得进，ver=4");
+
+        RunLog mm;
+        for (int n : {5, 40, 12})
+        {
+            RunEntry x = run (static_cast<std::uint32_t> (n), 100 + n, {{"车A", "000"}});
+            x.anchorSeenKnown = true;
+            x.anchorSeen      = static_cast<std::uint32_t> (n);
+            mm.entries.push_back (x);
+        }
+        ckEqI (40, static_cast<long> (runAnchorSeenMax (mm)), "J8 ★ 取最大值当「锚至少到过几行」");
+
+        RunLog plain;
+        RunEntry px = run (1, 100, {{"车A", "000"}});
+        plain.entries.push_back (px);
+        ckEqI (0, static_cast<long> (runAnchorSeenMax (plain)), "J9 ★ 一条都没记 → 0（0 就是「没材料」）");
+
+        RunLog bad;
+        const std::string broken = "DOIPRUNS 4\nR 0001 00000100 1764512400 0904960e AN=4x2 车A:000 00000000\n";
+        ck (!runParse (broken, bad, w), "J10 ★ 锚行数写坏了 → 整份不认（宁可不读，不猜）");
+
+        // 下界从「最近一次重建」算起：中间那一趟记了 0，说明锚被整份删了、按新的一份重建，
+        // 之前那个数（旧锚长到过几行）对新的一份不成立 —— 不从这儿断开，重建之后天天冤枉。
+        RunLog rb;
+        for (int n : {0, 30, 8})
+        {
+            RunEntry x = run (static_cast<std::uint32_t> (n + 1), 100 + n, {{"车A", "000"}});
+            x.anchorSeenKnown = true;
+            x.anchorSeen      = static_cast<std::uint32_t> (n);
+            rb.entries.push_back (x);
+        }
+        ckEqI (30, static_cast<long> (runAnchorSeenMax (rb)),
+               "J11 ★ 下界从最近一次重建算起（更早那份锚的数不算）");
+
+        std::uint32_t lastSeen = 999;
+        ck (runAnchorSeenLast (rb, lastSeen) && lastSeen == 8,
+            "J12 ★ 判砍尾比的是「上一趟」那个数");
+
+        RunLog lk;
+        RunEntry kx = run (1, 100, {{"车A", "000"}});
+        lk.entries.push_back (kx);
+        lastSeen = 999;
+        ck (!runAnchorSeenLast (lk, lastSeen) && lastSeen == 0,
+            "J13 一条都没记 → 没材料，不硬判（不是「见过 0 行」）");
     }
 
     std::printf ("\n通过 %d 项，失败 %d 项\n", g_pass, g_fail);

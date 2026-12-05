@@ -144,10 +144,10 @@ TZ=UTC "$CK" --fleet "$F2" --key "$KEY1" --runs "$R1" > "$TMP/1.out" 2>&1
 ck "1" "$?" "跑得动（不通过，退 1）"
 H1="$(head -1 "$R1")"
 [ -n "${DEBUG:-}" ] && { cat "$TMP/1.out"; cat "$R1"; }
-ck "1" "$(printf '%s' "$H1" | grep -qE '^DOIPRUNS 3( TZ=-?[0-9]+)?( SIG=[0-9a-f]{32})?$' && echo 1 || echo 0)" \
+ck "1" "$(printf '%s' "$H1" | grep -qE '^DOIPRUNS (3|4)( TZ=-?[0-9]+)?( SIG=[0-9a-f]{32})?$' && echo 1 || echo 0)" \
     "★ 头行是 DOIPRUNS 3（终于升版本了 —— 行格式真变了）"
 cknot "$R1" "M=" "★ 头行不再带 M=（每行都有，头行再写就有两个真相）"
-ck "7" "$(sed -n '2p' "$R1" | awk '{print NF}')" \
+ck "8" "$(sed -n '2p' "$R1" | awk '{print NF}')" \
     "★ 一行 7 段：R / 序号 / 秒 / 墙钟 / 机器 / 车A:状态 / 校验"
 MYTAG="$(sed -n '2p' "$R1" | awk '{print $5}')"
 ck "1" "$(printf '%s' "$MYTAG" | grep -qE '^[0-9a-f]{8}$' && echo 1 || echo 0)" "本机指纹算出来了（$MYTAG）"

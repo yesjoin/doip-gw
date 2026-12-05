@@ -965,6 +965,12 @@ int main (int argc, char **argv)
             std::size_t          anchorLinkN   = 0;   // 锚一共几条 A 行（报告里点名字用）
             std::string          anchorText;         // M75：写下一行时要接在它后面
             std::string          anchorMachine;      // M76：这份账是哪台机器记的（写锚时记下来）
+            // M77：账里记过的「读到时锚有多少行」的最大值（锚长度的下界）；
+            //      anchorShrunk = 手上的锚比这个下界还短 —— 尾巴被删 / 换成了旧的一份
+            std::uint32_t        anchorSeenMax = 0;   // 历史最大（下界；写进账用）
+            std::uint32_t        anchorSeenLast = 0;  // 上一趟记下的数（判砍尾用）
+            bool                 anchorSeenLastKnown = false;
+            bool                 anchorShrunk  = false;
             runledger::Verdict           ledgerVerdict;
             audit::RecordAgree recCheck;   // M48：两份记录的自洽校验（没有第二份就保持空）
             // M56：这份历史的「几点」该按哪个时区说 —— 头行记了就按它，没记就按本机现在这个。
@@ -1025,6 +1031,11 @@ int main (int argc, char **argv)
                     //   否则第一行永远空着 M=，下一次还得靠猜。
                     anchorMachine = myTag;
 
+                    // M77：账里记过的「锚至少长到过几行」。只增不减 —— 这是下界。
+                    //   判砍尾比的是「上一趟写下的那个数」：上一趟见过 N 行，这一趟不到 N 就是被砍了。
+                    anchorSeenMax = audit::runAnchorSeenMax (runsLog);
+                    anchorSeenLastKnown = audit::runAnchorSeenLast (runsLog, anchorSeenLast);
+
                     // M70：外锚 —— 账在别处也记了一份。
                     // 锚只增不减（DROPPED、链上条数、最大序号都只会变大），
                     // 所以「锚里出现过的最大值」是一个下界：账变得比它还小，就是被人动过 ——
@@ -1048,6 +1059,14 @@ int main (int argc, char **argv)
                             anchorLinkAt  = runanchor::checkAnchorLinks (aText, anchorLinkOld);
                             anchorLinkN   = anchorWatch.lines;
                             if (anchorLinkAt > 0) g_anchorBad = true;
+                            // M77：锚的尾巴也不能删。账里记着「读到时锚有多少行」，
+                            // 取最大值就是下界（锚只增不减）—— 手上的锚比它还短，
+                            // 只能是尾巴被删掉，或者被换成了更早的一份。
+                            if (anchorSeenLastKnown && anchorWatch.lines < anchorSeenLast)
+                            {
+                                anchorShrunk = true;
+                                g_anchorBad  = true;
+                            }
                             std::uint64_t rowsNow = 0;
                             for (const runledger::Level &l : runLevels) rowsNow += l.rows;
                             std::uint64_t wallNow = runsLog.entries.empty ()
@@ -1129,10 +1148,30 @@ int main (int argc, char **argv)
                     re.sec = roundSec;   // 与便条同一个秒（M49）：两份记录才指得准同一趟
                     // M53：新文件写 v2（带墙钟）；老文件沿用它的版本，不偷偷升级格式
                     // M62：新文件写 v3（每行再带机器指纹）；已有的 v1/v2 继续按原样追加
-                    const int writeVer = (!runsExist || runsLog.ver >= 3) ? 3 : (runsLog.v2 ? 2 : 1);
+                    // M77：新文件写 v4（每行再带「这一趟读锚时锚有多少行」）；
+                    //      已有的 v3 继续按 v3 追加 —— 与 M62 同一个规矩，不偷偷升格式。
+                    const int writeVer = (!runsExist || runsLog.ver >= 4)
+                                             ? 4
+                                             : (runsLog.ver >= 3 ? 3 : (runsLog.v2 ? 2 : 1));
                     const bool writeV2 = writeVer >= 2;
                     if (writeV2) re.wall = static_cast<std::uint64_t> (std::time (nullptr));
                     if (writeVer >= 3) re.machineTag = myTag;
+                    // M77：把「这一刻手上这份锚有多少行」记进账 —— 下趟拿它当锚长度的下界。
+                    //   没带锚 / 锚读不出来就记 -（有这一列但不知道），不记 0。
+                    if (writeVer >= 4 && !anchorPath.empty () && anchorReadWhy.empty ())
+                    {
+                        re.anchorSeenKnown = true;
+                        // ★ 这一趟读到的行数不直接写下去：
+                        //   锚被砍过时写「读到的」，等于把下界一起降下来，下趟就查不出来了。
+                        //   所以写 max(历史最大, 本趟行数)；只有「锚整份不在了、这次重建」
+                        //   才记 0 —— 那是新的一份锚，行数重新数。
+                        //   本趟还会往锚里追加一行，所以「这趟过后锚至少几行」= 读到的 + 1。
+                        //   记「读到的」会少算一行：锚 2 行、砍成 1 行时，上一趟记的正好也是 1，
+                        //   一比就相等，砍尾漏过去（M77 自己踩过这一下）。
+                        const std::uint32_t seenAfter =
+                            static_cast<std::uint32_t> (anchorWatch.lines) + 1u;
+                        re.anchorSeen = anchorFresh ? 0 : std::max (anchorSeenMax, seenAfter);
+                    }
                     for (const audit::FleetLine &l : now.cars)
                     {
                         audit::RunCell cell;
@@ -1652,7 +1691,16 @@ int main (int argc, char **argv)
                                              anchorReadWhy.c_str ());
                             else if (anchorFresh)
                             {
-                                if (anchorWrote)
+                                if (anchorWrote && anchorSeenMax > 0)
+                                    std::printf ("--- 外锚 ---\n"
+                                                 "  ★ 锚整份都不在了，但**这不是第一次**："
+                                                 "账里记着见过第 %u 行，手上 0 行\n"
+                                                 "  （账说它见过，盘上一行没有 —— 是被删了，还是挪走了，"
+                                                 "从盘上分不出来。这次按新的一份建：%s）\n"
+                                                 "  （锚要和账分开放。放在同一个目录、同一个手能改的地方，等于没锚；"
+                                                 "  M70 口径：这件事不判账，退 0）\n",
+                                                 anchorSeenMax, anchorPath.c_str ());
+                                else if (anchorWrote)
                                     std::printf ("--- 外锚 ---\n"
                                                  "  · 第一次用锚（或者锚被删了 —— 这两件事从磁盘上分不出来），"
                                                  "这次建了一份：%s\n"
@@ -1664,6 +1712,16 @@ int main (int argc, char **argv)
                                                  "写了只会让人更放心\n");
                                 else
                                     std::printf ("--- 外锚 ---\n  ★ 锚没建成：%s\n", anchorWhy.c_str ());
+                            }
+                            else if (anchorShrunk)
+                            {
+                                std::printf ("--- 外锚（账在别处也记了一份）---\n");
+                                std::printf ("  · 锚比账里记的短：账里记着见过第 %u 行，手上这份只有 %zu 行\n",
+                                             anchorSeenMax, anchorWatch.lines);
+                                std::printf ("  （锚只增不减：一行没写成，下一趟也还是这么多行。"
+                                             "比这还少，只能是**尾巴被删掉**，或者被换成了更早的一份。"
+                                             " 把 --anchor 指到一个新位置也会这样 —— "
+                                             "那种情况确认过就重开一份账）\n");
                             }
                             else if (anchorVerdict.code == runanchor::kAnchorForeign)
                             {
@@ -1748,6 +1806,10 @@ int main (int argc, char **argv)
                                 std::printf ("  （这份锚里还没有一行记着「是哪台机器记的那份账」"
                                              "（账里没指纹，就记不下来）：换台机器巡检时只能照旧比。"
                                              "等账里记了指纹，这一趟起就记上）\n");
+                            else if (anchorSeenMax == 0)
+                                std::printf ("  （这份账还没记「锚写到第几行」（v3 及更老的账）："
+                                             "锚的尾巴被删掉这一趟还看不出来。"
+                                             "新建的账从 v4 起每行都记 —— 老账不偷偷升格式）\n");
                             else if (!anchorWrote && key == nullptr)
                                 std::printf ("  （这次没带密钥，锚没写 —— 锚行要 MAC，没 MAC 的锚谁都能改）\n");
                             else if (!anchorWrote)

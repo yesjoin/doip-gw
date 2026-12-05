@@ -104,7 +104,9 @@ int main ()
         ck (!parseHeadFull ("DOIPRUNS 3 M=1a2b3c4d", h, why),
             "B3 ★ v3 头行写 M= → 不认（每行都有，头行再写就有两个真相）");
         ck (!parseHeadFull ("DOIPRUNS 3 TZ=0 M=1a2b3c4d", h, why), "B4 同上，带 TZ 也不行");
-        ck (!parseHeadFull ("DOIPRUNS 4", h, why), "B5 版本 4 没见过 → 不认（不猜）");
+        ck (parseHeadFull ("DOIPRUNS 4", h, why) && h.ver == 4 && h.v2,
+            "B5 版本 4 认了（M77）：ver=4，带墙钟");
+        ck (!parseHeadFull ("DOIPRUNS 5", h, why), "B5b 版本 5 还没影 → 不认（不猜）");
 
         ck (parseHeadFull ("DOIPRUNS 2 TZ=28800 M=1a2b3c4d", h, why) && h.ver == 2 &&
                 h.machineKnown,

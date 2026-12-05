@@ -107,6 +107,11 @@ struct RunEntry
     std::uint64_t wall = 0;   // 墙钟 epoch 秒（M53 起；v1 历史是 0 = 没记）
     // M62：这一条是哪台机器记的（v3 起每行都带）。空 = 这一行没记（v1/v2）。
     std::string   machineTag;
+    // M77：这一趟**读锚**的时候，锚文件里有多少行（v4 起每行都带）。
+    //   known 为假 = 这一行没记（v3 及更老）—— 「没记」不等于「0 行」。
+    //   多趟取最大值就是「锚至少长到过几行」，拿它去和手上的锚比长短。
+    bool          anchorSeenKnown = false;
+    std::uint32_t anchorSeen      = 0;
 
     std::vector<RunCell> cells;
 
@@ -170,6 +175,41 @@ struct RunLog
     }
 };
 
+// M77：账里记过的「读到锚时锚有多少行」的最大值。
+//   锚只增不减，所以这是个下界：手上的锚比它还短，只能是尾巴被删或换成了旧的一份。
+//   返回 0 = 这份账里一条都没记（v3 及更老）—— 那时没有材料，不准判。
+// M77：锚行数的下界 —— 从「最近一次重建」算起，记过的最大值。
+//   为什么要从重建算起：锚整份被删、这一趟按新的一份建时，账里记 0。
+//   新的一份是从 1 行重新数的，之前那个数（旧锚长到过几行）对它已经不成立了；
+//   不从这儿断开，重建之后就永远拿旧数去比，天天冤枉（M77 自己踩过）。
+inline std::uint32_t runAnchorSeenMax (const RunLog &log)
+{
+    std::uint32_t m = 0;
+    for (std::size_t i = log.entries.size (); i-- > 0;)
+    {
+        const RunEntry &e = log.entries[i];
+        if (!e.anchorSeenKnown) continue;
+        if (e.anchorSeen > m) m = e.anchorSeen;
+        if (e.anchorSeen == 0) break;   // 到最近一次重建为止
+    }
+    return m;
+}
+
+// M77：最近一条记过的「读到时锚有多少行」—— 就是上一趟写下的数。
+//   判定锚有没有被砍，比的是它：上一趟见过 N 行，这一趟不到 N 就是被砍了。
+//   返回 false = 这条账里没记（v3 及更老），不准判。
+inline bool runAnchorSeenLast (const RunLog &log, std::uint32_t &out)
+{
+    for (std::size_t i = log.entries.size (); i-- > 0;)
+        if (log.entries[i].anchorSeenKnown)
+        {
+            out = log.entries[i].anchorSeen;
+            return true;
+        }
+    out = 0;
+    return false;
+}
+
 // 墙钟是 10 位十进制（epoch 秒到 2286 年），不远超 12 位够用。
 // ⚠ 不能直接复用 deny::parseDec —— 那个是 M33 账本的规矩，**限 8 位**，
 //   喂 10 位的墙钟会一声不响地返回 false（M53 踩过，表现为「读不出来但不说原因」）。
@@ -195,6 +235,8 @@ inline std::string runLineBodyVer (const RunEntry &e, int ver)
     std::string b = "R " + pad (e.seq, 4) + " " + pad (e.sec, 8);
     if (ver >= 2) b += " " + std::to_string (e.wall);
     if (ver >= 3) b += " " + (e.machineTag.empty () ? std::string ("-") : e.machineTag);
+    // M77：再带一列「这一趟读锚时锚有多少行」。没记就写 -（有这一列但不知道）。
+    if (ver >= 4) b += " AN=" + (e.anchorSeenKnown ? pad (e.anchorSeen, 6) : std::string ("-"));
     for (const RunCell &c : e.cells) b += " " + c.name + ":" + c.state;
     return b;
 }
@@ -297,10 +339,37 @@ inline bool runParseLineVer (const std::string &lineIn, RunEntry &out, std::stri
         }
         firstCar += 1;
     }
+    if (ver >= 4)
+    {
+        // M77：锚行数列 —— AN=<六位以内十进制> 或 AN=-（这一趟没带锚 / 锚读不了）
+        if (firstCar >= parts.size () - 1)
+        {
+            why = "历史行是 v4（带锚行数列），但少了一列";
+            return false;
+        }
+        const std::string &an = parts[firstCar];
+        if (an.rfind ("AN=", 0) != 0)
+        {
+            why = "历史行是 v4，锚行数那一列要写成 AN=<行数> 或 AN=-";
+            return false;
+        }
+        const std::string num = an.substr (3);
+        if (num != "-")
+        {
+            std::uint64_t n = 0;
+            if (!deny::parseDec (num, n) || n > 999999)
+            {
+                why = "历史行里的锚行数不是六位以内的十进制";
+                return false;
+            }
+            out.anchorSeenKnown = true;
+            out.anchorSeen      = static_cast<std::uint32_t> (n);
+        }
+        firstCar += 1;
+    }
     for (std::size_t i = firstCar; i + 1 < parts.size (); ++i)
     {
-        const std::size_t colon = parts[i].rfind (':');
-        if (colon == std::string::npos || colon == 0 || parts[i].size () - colon - 1 != 3)
+        const std::size_t colon = parts[i].rfind (':');        if (colon == std::string::npos || colon == 0 || parts[i].size () - colon - 1 != 3)
         {
             why = "历史行里有一台车的写法不对（要 名字:三位状态）";
             return false;
@@ -381,15 +450,16 @@ inline bool parseHeadFull (const std::string &line, Head &h, std::string &why)
 
     if (toks.size () < 2 || toks[0] != "DOIPRUNS")
     {
-        why = "历史文件版本行不对（要 DOIPRUNS 1 / 2 / 2 TZ=… M=… / 3 TZ=…）";
+        why = "历史文件版本行不对（要 DOIPRUNS 1 / 2 / 2 TZ=… M=… / 3 TZ=… / 4 TZ=…）";
         return false;
     }
     if (toks[1] == "1")      { h.ver = 1; h.v2 = false; }
     else if (toks[1] == "2") { h.ver = 2; h.v2 = true; }
     else if (toks[1] == "3") { h.ver = 3; h.v2 = true; }
+    else if (toks[1] == "4") { h.ver = 4; h.v2 = true; }
     else
     {
-        why = "历史文件版本行不对（要 DOIPRUNS 1 / 2 / 2 TZ=… M=… / 3 TZ=…）";
+        why = "历史文件版本行不对（要 DOIPRUNS 1 / 2 / 2 TZ=… M=… / 3 TZ=… / 4 TZ=…）";
         return false;
     }
 
@@ -1001,9 +1071,9 @@ inline bool runAppend (const std::string &path, const RunEntry &e, bool fileExis
         if (ver == 1) out = "DOIPRUNS 1\n";
         else
         {
-            out = (ver >= 3) ? "DOIPRUNS 3" : "DOIPRUNS 2";
+            out = (ver >= 4) ? "DOIPRUNS 4" : ((ver >= 3) ? "DOIPRUNS 3" : "DOIPRUNS 2");
             if (zoneSec != kZoneUnset) out += " TZ=" + std::to_string (zoneSec);
-            // v3 的指纹在行里，头行不写（M62）
+            // v3 的指纹在行里，头行不写（M62）；v4 同理（M77 的锚行数也在行里）
             if (ver < 3 && !machineTag.empty ()) out += " M=" + machineTag;
             // M69：新建头行就签上（没带密钥就不签 —— 三态里的「没签」）
             out = runstamp::withSig (out, key);
