@@ -440,6 +440,38 @@ bool readTextFile (const std::string &path, std::string &out, bool &exists, std:
 }
 
 // M70：锚是追加写的。fresh=true 时先写头行 —— 顺序反了，整份锚都读不出来。
+// M78：写账之前先探一次「锚到底能不能追加」。
+//   为什么要提前探：账是先落盘的（锚行要记账写完之后的样子：链指纹、窗口、桶），
+//   等写完账再知道「锚写不进去」，账里那一行已经替锚记了「这趟又长了一行」——
+//   下一趟一读就少一行，程序自己判「锚被砍了尾巴」，冤枉。
+//   探不到就不记那 +1，也不假装写过。
+//   探的是「能不能写」，不是「写了一定成功」：磁盘满在 write 那一刻才报，那是残余（见报告 §10）。
+bool probeAnchorAppendable (const std::string &path, bool exists, std::string &why)
+{
+    if (exists)
+    {
+        std::FILE *f = std::fopen (path.c_str (), "ab");
+        if (f == nullptr)
+        {
+            why = std::string ("锚写不进去（打不开 ") + path + "：" + std::strerror (errno) + "）";
+            return false;
+        }
+        std::fclose (f);
+        return true;
+    }
+    // 锚还不存在：看它所在的目录能不能新建
+    const std::string probe = path + ".probe";
+    std::FILE        *f     = std::fopen (probe.c_str (), "wb");
+    if (f == nullptr)
+    {
+        why = std::string ("锚写不进去（建不了 ") + probe + "：" + std::strerror (errno) + "）";
+        return false;
+    }
+    std::fclose (f);
+    std::remove (probe.c_str ());
+    return true;
+}
+
 bool appendAnchor (const std::string &path, const runanchor::Line &l, const auth::Secret &key,
                    bool fresh, std::string &why)
 {
@@ -971,6 +1003,8 @@ int main (int argc, char **argv)
             std::uint32_t        anchorSeenLast = 0;  // 上一趟记下的数（判砍尾用）
             bool                 anchorSeenLastKnown = false;
             bool                 anchorShrunk  = false;
+            bool                 anchorWritable = false;   // M78：写账之前探到的「锚能不能追加」
+            std::string          anchorWritableWhy;
             runledger::Verdict           ledgerVerdict;
             audit::RecordAgree recCheck;   // M48：两份记录的自洽校验（没有第二份就保持空）
             // M56：这份历史的「几点」该按哪个时区说 —— 头行记了就按它，没记就按本机现在这个。
@@ -1048,11 +1082,18 @@ int main (int argc, char **argv)
                         if (!readTextFile (anchorPath, aText, aExists, anchorWhy))
                             anchorReadWhy = anchorWhy;
                         else if (!aExists)
-                            anchorFresh = true;
+                        {
+                            anchorFresh    = true;
+                            anchorWritable = probeAnchorAppendable (anchorPath, false,
+                                                                    anchorWritableWhy);
+                        }
                         else
                         {
                             anchorWatch = runanchor::watchOf (aText, key);
                             anchorText  = aText;   // M75：写下一行时按它的最后一行接链
+                            // M78：先探一下能不能写 —— 后面填 AN= 要用这个结果
+                            anchorWritable = probeAnchorAppendable (anchorPath, true,
+                                                                    anchorWritableWhy);
                             // M75：锚自己是不是一条连得上的链。
                             // 只验「每一行记的 P= 等不等于上一整行的摘要」—— 与账无关，
                             // 所以哪怕账一条没动，锚中间少了一行也照样说得出来。
@@ -1158,8 +1199,12 @@ int main (int argc, char **argv)
                     if (writeVer >= 3) re.machineTag = myTag;
                     // M77：把「这一刻手上这份锚有多少行」记进账 —— 下趟拿它当锚长度的下界。
                     //   没带锚 / 锚读不出来就记 -（有这一列但不知道），不记 0。
-                    if (writeVer >= 4 && !anchorPath.empty () && anchorReadWhy.empty ())
+                    if (writeVer >= 4 && !anchorPath.empty () && anchorReadWhy.empty () &&
+                        !(anchorFresh && !anchorWritable))
                     {
+                        // M78：锚整份不见了、这次又写不进去 —— 那不是「按新的一份建」，
+                        //   是「什么也没建成」。记 0 会被当成「重建点」，把下界一起清掉：
+                        //   真锚回来（比如目录又挂上了）一百行，也就没人报了。记「不知道」。
                         re.anchorSeenKnown = true;
                         // ★ 这一趟读到的行数不直接写下去：
                         //   锚被砍过时写「读到的」，等于把下界一起降下来，下趟就查不出来了。
@@ -1168,8 +1213,10 @@ int main (int argc, char **argv)
                         //   本趟还会往锚里追加一行，所以「这趟过后锚至少几行」= 读到的 + 1。
                         //   记「读到的」会少算一行：锚 2 行、砍成 1 行时，上一趟记的正好也是 1，
                         //   一比就相等，砍尾漏过去（M77 自己踩过这一下）。
+                        //   M78：只有「确实写得进去」才算这一趟会多一行 —— 写不进去就记读到的。
                         const std::uint32_t seenAfter =
-                            static_cast<std::uint32_t> (anchorWatch.lines) + 1u;
+                            static_cast<std::uint32_t> (anchorWatch.lines) +
+                            (anchorWritable ? 1u : 0u);
                         re.anchorSeen = anchorFresh ? 0 : std::max (anchorSeenMax, seenAfter);
                     }
                     for (const audit::FleetLine &l : now.cars)
@@ -1290,8 +1337,12 @@ int main (int argc, char **argv)
                                     }
                                     al.prevKnown = true;
                                     al.prev      = runanchor::prevForAppend (anchorText, anchorFresh);
-                                    anchorWrote = appendAnchor (anchorPath, al, *key, anchorFresh,
-                                                                anchorWhy);
+                                    // M78：写不进去就不试 —— 试也只会留半行，还不如干净地不动。
+                                    if (anchorWritable)
+                                        anchorWrote = appendAnchor (anchorPath, al, *key,
+                                                                    anchorFresh, anchorWhy);
+                                    else
+                                        anchorWhy = anchorWritableWhy;
                                 }
                             }
                             else
@@ -1813,7 +1864,9 @@ int main (int argc, char **argv)
                             else if (!anchorWrote && key == nullptr)
                                 std::printf ("  （这次没带密钥，锚没写 —— 锚行要 MAC，没 MAC 的锚谁都能改）\n");
                             else if (!anchorWrote)
-                                std::printf ("  ★ 锚没写进去：%s（账这一趟写成了；锚落后一行，下次接上）\n",
+                                std::printf ("  ★ 锚没写进去：%s\n"
+                                             "  （账这一趟写成了，但账里没替锚多记一行 —— "
+                                             "按「读到几行」记的。下一趟照常接上，不会判成「锚被砍了尾巴」）\n",
                                              anchorWhy.c_str ());
                         }
                         if (rotateCount > 0 && key == nullptr && sigSeen > 0)
