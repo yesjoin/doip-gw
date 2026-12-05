@@ -63,6 +63,7 @@ struct Level
     std::size_t   dropped  = 0;
     std::size_t   rows     = 0;       // 这一份里有多少条 R 行
     bool          knownW   = false;   // 这一份有没有墙钟（v2 起才有）
+    std::string   head;               // M69：头行原文（验签名用，不参与算账）
     std::uint64_t firstWall = 0;
     std::uint64_t lastWall  = 0;
 };

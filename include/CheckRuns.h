@@ -32,6 +32,7 @@
 #include "RunRotate.h"            // M66：主文件满了往哪滚
 #include "RunTotal.h"             // M67：滚出去的次数记在头行
 #include "RunLedger.h"            // M68：头行的账，用归档对一遍
+#include "RunStamp.h"             // M69：头行也签个名
 #include "Sha256.h"
 
 namespace doip
@@ -153,6 +154,8 @@ struct RunLog
     // 那时只能说「手上还有多少」，不能说「一共多少」。
     bool                  droppedKnown = false;
     std::size_t           dropped      = 0;
+    // M69：主文件/这一份的头行原文（验签名用；算账不用它）
+    std::string           head;
 
     bool empty () const { return entries.empty (); }
     const RunEntry *last () const { return entries.empty () ? nullptr : &entries.back (); }
@@ -357,6 +360,8 @@ struct Head
     // ★ 不知道就是不知道：缺失不等于 0（见 RunTotal.h 的三态）。
     bool        droppedKnown = false;
     std::size_t dropped      = 0;
+    // M69：头行的签名（32 位十六进制）。空 = 没签（老文件 / 写的时候没带密钥）。
+    std::string sig;
 };
 
 inline bool parseHeadFull (const std::string &line, Head &h, std::string &why)
@@ -479,8 +484,41 @@ inline bool parseHeadFull (const std::string &line, Head &h, std::string &why)
             h.dropped      = n;
             continue;
         }
-        why = "历史文件版本行里有看不懂的字段（只认 TZ= / M= / DROPPED=）";
+        if (t.rfind ("SIG=", 0) == 0)
+        {
+            if (!h.sig.empty ())
+            {
+                why = "历史文件版本行里的 SIG= 写了两遍";
+                return false;
+            }
+            const std::string sg = t.substr (4);
+            bool              ok = sg.size () == runstamp::kSigLen;
+            for (char c : sg)
+                if (!runstamp::isHex (c)) { ok = false; break; }
+            if (!ok)
+            {
+                why = "历史文件版本行里的 SIG= 写坏了（要 32 位十六进制）";
+                return false;
+            }
+            h.sig = sg;
+            continue;
+        }
+        why = "历史文件版本行里有看不懂的字段（只认 TZ= / M= / DROPPED= / SIG=）";
         return false;
+    }
+
+    // M69：SIG 必须是最末尾那一笔 —— 它签的是「前面整句」，
+    // 中间再插东西，签名到底是签哪一版就说不清了。
+    if (!h.sig.empty ())
+    {
+        std::string core, sig;
+        bool        formed = false;
+        runstamp::split (line, core, sig, &formed);
+        if (!formed || sig != h.sig)
+        {
+            why = "历史文件版本行里的 SIG= 不在最后（它签的是前面那一整句）";
+            return false;
+        }
     }
 
     if (!h.v2 && (h.zoneKnown || h.machineKnown))
@@ -544,6 +582,7 @@ inline bool runParse (const std::string &text, RunLog &out, std::string &why,
         out.machineTag   = h.machineTag;
         out.droppedKnown = h.droppedKnown;   // M67
         out.dropped      = h.dropped;
+        out.head         = lines[0];         // M69：验签名要原文
     }
     out.v2  = v2;
     out.ver = ver;
@@ -650,6 +689,7 @@ inline runledger::Level levelOf (std::size_t level, const RunLog &log)
     l.knownD  = log.droppedKnown;
     l.dropped = log.dropped;
     l.rows    = log.fileCount;
+    l.head    = log.head;      // M69：验签名用
     if (!log.entries.empty () && log.ver >= 2)
     {
         const std::uint64_t f = log.entries.front ().wall;
@@ -805,7 +845,7 @@ inline bool runWriteAtomic (const std::string &path, const std::string &text, st
 //   「顺手挪了」，而文件根本没动）。
 inline bool runRotate (const std::string &path, std::size_t keep, std::size_t maxArch,
                        std::string &why, bool &rotated, std::size_t *droppedNow = nullptr,
-                       std::size_t *droppedTotal = nullptr)
+                       std::size_t *droppedTotal = nullptr, const auth::Secret *key = nullptr)
 {
     why.clear ();
     rotated = false;
@@ -898,6 +938,9 @@ inline bool runRotate (const std::string &path, std::size_t keep, std::size_t ma
         std::string newHead = head;
         if (!head.empty ())
             newHead = runtotal::withTag (head, base + gone);
+        // M69：DROPPED 变了，旧签名必然对不上 —— 有密钥就重签，
+        // 没密钥就把 SIG 剥掉退回「没签」（留一个必坏的签名等于天天假报）。
+        newHead = runstamp::withSig (newHead, key);
         std::string t;
         if (!newHead.empty ()) t += newHead + "\n";
         for (std::size_t i = idx; i < body.size (); ++i) t += body[i] + "\n";
@@ -941,7 +984,8 @@ inline constexpr int kZoneUnset = -999999;
 
 inline bool runAppend (const std::string &path, const RunEntry &e, bool fileExists,
                        std::string &why, bool v2 = false, int zoneSec = kZoneUnset,
-                       const std::string &machineTag = std::string (), int ver = 0)
+                       const std::string &machineTag = std::string (), int ver = 0,
+                       const auth::Secret *key = nullptr)
 {
     if (ver == 0) ver = v2 ? 2 : 1;
 
@@ -961,6 +1005,8 @@ inline bool runAppend (const std::string &path, const RunEntry &e, bool fileExis
             if (zoneSec != kZoneUnset) out += " TZ=" + std::to_string (zoneSec);
             // v3 的指纹在行里，头行不写（M62）
             if (ver < 3 && !machineTag.empty ()) out += " M=" + machineTag;
+            // M69：新建头行就签上（没带密钥就不签 —— 三态里的「没签」）
+            out = runstamp::withSig (out, key);
             out += "\n";
         }
     }

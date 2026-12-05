@@ -384,6 +384,9 @@ void printOutcome (const Outcome &o, const PrintOpts &p, audit::Speak speak)
 
 // ---- M42：可被信号打断的等待 ----
 volatile std::sig_atomic_t g_stop = 0;
+// M69：头行签名验不过。不改报告的结构，只在退出码上补一刀 ——
+// 「车有没有问题」和「文件有没有被动过」是两件事，但后者更硬，不能退 0 了事。
+bool g_headSigBad = false;
 
 extern "C" void onStop (int)
 {
@@ -729,6 +732,8 @@ int main (int argc, char **argv)
             // 读的时候顺手记下来，后面跟主文件头行对一遍。
             std::vector<runledger::Level> runLevels;
             bool                                ledgerChecked = false;
+            std::size_t                         sigSeen = 0;   // M69：有几级头行带签名
+            std::size_t                         sigBadN = 0;   // M69：其中几级验不过
             runledger::Verdict           ledgerVerdict;
             audit::RecordAgree recCheck;   // M48：两份记录的自洽校验（没有第二份就保持空）
             // M56：这份历史的「几点」该按哪个时区说 —— 头行记了就按它，没记就按本机现在这个。
@@ -768,6 +773,18 @@ int main (int argc, char **argv)
                         ledgerVerdict = runledger::checkAll (runLevels);
                         ledgerChecked = true;
                     }
+
+                    // M69：头行的签名 —— 逐级验。没有密钥就只标「未验证」，
+                    // 不拿「没带密钥」当「被改过」（M35 的老规矩）。
+                    for (runledger::Level &l : runLevels)
+                    {
+                        if (!runstamp::hasSig (l.head)) continue;
+                        ++sigSeen;
+                        if (key != nullptr &&
+                            runstamp::verify (l.head, *key) == runstamp::kBad)
+                            ++sigBadN;
+                    }
+                    if (sigBadN > 0) g_headSigBad = true;
                     if (runsLog.zoneKnown) histZone = runsLog.zoneSec;
                     zoneSrc = runsLog.zoneKnown ? 0 : 2;
                     if (tzArgSec != audit::kZoneUnset)
@@ -824,7 +841,7 @@ int main (int argc, char **argv)
                             // M56：新建文件时把头行的时区写上（老文件不改头 —— 追加式，不重写）
                             const int headZone = curOffKnown ? curOff : audit::kZoneUnset;
                             if (audit::runAppend (runsPath, re, runsExist, runsWhy, writeV2,
-                                                  headZone, myTag, writeVer))
+                                                  headZone, myTag, writeVer, key))
                             {
                                 runsLog.entries.push_back (re);   // 内存里补上，好算连续
                                 // M66：写成功了才谈归档 —— 文件满了就滚一半。
@@ -835,7 +852,7 @@ int main (int argc, char **argv)
                                     bool        rolled = false;
                                     std::size_t droppedTotal = 0;
                                     if (!audit::runRotate (runsPath, runsKeep, 3, rw, rolled,
-                                                           &rolledGone, &droppedTotal))
+                                                           &rolledGone, &droppedTotal, key))
                                         runsRotateWhy = rw;
                                     else if (rolled)
                                     {
@@ -1218,10 +1235,27 @@ int main (int argc, char **argv)
                                          "或者文件被换过 —— 这次照常出结论，"
                                          "但这份历史的账别当准）\n");
                         }
+
+                        // M69：签名对不上 —— 这一条比「账对不上」更硬：
+                        // 账对不上可能是文件坏了；签名对不上是「有人拿着写权限改过」。
+                        if (sigBadN > 0)
+                        {
+                            std::printf ("--- 头行的签名 ---\n");
+                            std::printf ("  · %zu 级头行的签名对不上（这次一共验了 %zu 级）"
+                                         "—— 头行被改过，或者换了密钥\n",
+                                         sigBadN, sigSeen);
+                            std::printf ("  （DROPPED 是头行自己写的数，不是程序算出来的。"
+                                         "签名对不上，这份历史的数一个都别信；"
+                                         "改动落在哪一级，看上面那段对账）\n");
+                        }
                         if (rotateCount > 0)
                             std::printf ("  （这一趟顺手把前面几条挪进了 %s.1：主文件到上限了。"
                                          "「连续几次」照数，不受影响）\n",
                                          runsPath.c_str ());
+                        if (rotateCount > 0 && key == nullptr && sigSeen > 0)
+                            std::printf ("  （这次没带密钥，头行的签名撤掉了 —— "
+                                         "滚动必然改 DROPPED，旧签名对不上。"
+                                         "头行是追加写的，补签名要等下次滚动 —— 不为了补一笔签名去重写整份文件）\n");
                         if (rolledGone > 0)
                             std::printf ("  （最旧的那一级满了，%zu 条退出文件 —— "
                                          "次数记在头行里，「一共几次」不会因此变少）\n",
@@ -1366,7 +1400,7 @@ int main (int argc, char **argv)
             hasBefore = true;
             beforeOk  = true;
 
-            if (watchSec <= 0) return fs.exitCode ();
+            if (watchSec <= 0) { const int rc = fs.exitCode (); return rc != 0 ? rc : (g_headSigBad ? 1 : 0); }
             if (g_stop) break;
             sleepInterruptible (watchSec * 1000L);
         }
@@ -1461,7 +1495,10 @@ int main (int argc, char **argv)
             std::fprintf (stderr, "[quiet] %s：%s\n", audit::speakName (speak), d.why.c_str ());
         }
         printOutcome (o, p, speak);
-        return o.rep.exitCode ();
+        {
+            const int rc = o.rep.exitCode ();
+            return rc != 0 ? rc : (g_headSigBad ? 1 : 0);
+        }
     }
 
     // ---- 循环模式（M42）----

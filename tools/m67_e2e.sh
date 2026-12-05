@@ -137,7 +137,7 @@ echo "=== 段二：滚一次（还没删到 .3）→ 头行记 DROPPED=0，报�
 # ============================================================================
 R2="$TMP/r2.txt"; mkhist "$R2" "DOIPRUNS 3 TZ=28800" 1 2 3 4
 $CK --fleet "$F2" --key "$KEY1" --runs "$R2" --runs-keep 2 > "$TMP/2.out" 2>&1
-ck "1" "$(grep -c '^DOIPRUNS 3 TZ=28800 DROPPED=0$' "$R2")" "★ 滚过一次，头行就记上 DROPPED=0"
+ck "1" "$(grep -cE '^DOIPRUNS 3 TZ=28800 DROPPED=0( SIG=[0-9a-f]{32})?$' "$R2")" "★ 滚过一次，头行就记上 DROPPED=0"
 ck "4" "$(grep -c '^R ' "$R2.1")" ".1 收走 4 条"
 ckhas "$TMP/2.out" "历史 5 次巡检" "★ 一次都没丢 → 还是「历史 5 次巡检」，不说「一共」"
 cknot "$TMP/2.out" "滚出去" "★ 没丢东西就不许提「滚出去」"
@@ -154,7 +154,7 @@ mkhist "$R3.1"    "DOIPRUNS 3 TZ=28800" 17 18
 mkhist "$R3.2"    "DOIPRUNS 3 TZ=28800" 15 16
 mkhist "$R3.3"    "DOIPRUNS 3 TZ=28800" 12 13 14
 $CK --fleet "$F2" --key "$KEY1" --runs "$R3" --runs-keep 2 > "$TMP/3.out" 2>&1
-ck "1" "$(grep -c '^DOIPRUNS 3 TZ=28800 DROPPED=3$' "$R3")" "★ 头行 = DROPPED=3（原 .3 那 3 条）"
+ck "1" "$(grep -cE '^DOIPRUNS 3 TZ=28800 DROPPED=3( SIG=[0-9a-f]{32})?$' "$R3")" "★ 头行 = DROPPED=3（原 .3 那 3 条）"
 ck "2" "$(grep -c '^R ' "$R3.3")" "原 .2 那 2 条进了 .3"
 ck "12" "$(grand_of "$TMP/3.out")" "★ 一共 12 次 = 链上 9 + 滚出去 3"
 ckhas "$TMP/3.out" "其中 3 次已经滚出去" "★ 说清滚出去几次，不是含糊一句「一共」"
