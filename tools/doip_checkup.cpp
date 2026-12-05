@@ -28,6 +28,7 @@
 #include <ctime>
 #include <algorithm>
 #include <string>
+#include <utility>
 #include <vector>
 #include "ActivationAuth.h"
 #include "AuditReport.h"
@@ -486,6 +487,56 @@ std::string chainOfRuns (const std::string &runsPath)
     return runanchor::chainDigest (lines);
 }
 
+// M73：只收「序号落在 [hi-width+1, hi] 这一小段」的数据行，报两样：
+//   位图 —— 这 32 个位置里哪些序号还在（条数怎么变都比）
+//   指纹 —— 这些行按序号滚出来的摘要（位图一样时才比这个）
+// 窗口的右端是**锚自己记下的那个序号**，所以下一趟追加进来的新行撑不走它。
+void windowOfRuns (const std::string &runsPath, std::uint32_t hi, std::size_t width,
+                   std::uint32_t &bits, std::string &digest)
+{
+    bits = 0;
+    digest.clear ();
+    const std::uint32_t lo = (hi + 1 > width) ? static_cast<std::uint32_t> (hi + 1 - width) : 1;
+    std::vector<std::pair<unsigned long, std::string>> got;
+    const std::string files[4] = {runsPath + ".3", runsPath + ".2", runsPath + ".1", runsPath};
+    for (const std::string &f : files)
+    {
+        std::string text;
+        std::string why;
+        bool        exists = false;
+        if (!readTextFile (f, text, exists, why) || !exists) continue;
+        std::istringstream in (text);
+        std::string        line;
+        bool               first = true;
+        while (std::getline (in, line))
+        {
+            if (first) { first = false; continue; }   // 头行
+            if (line.empty ()) continue;
+            // 第二段就是序号（十进制）；读不出来就跳过这一行，不猜
+            const std::size_t p = line.find (' ');
+            if (p == std::string::npos) continue;
+            const std::size_t q = line.find (' ', p + 1);
+            if (q == std::string::npos) continue;
+            const std::string num = line.substr (p + 1, q - p - 1);
+            bool              ok  = !num.empty ();
+            for (char c : num)
+                if (c < '0' || c > '9') { ok = false; break; }
+            if (!ok) continue;
+            const unsigned long seq = std::strtoul (num.c_str (), nullptr, 10);
+            if (seq >= lo && seq <= hi) got.emplace_back (seq, line);
+        }
+    }
+    std::sort (got.begin (), got.end (),
+               [] (const auto &a, const auto &b) { return a.first < b.first; });
+    std::vector<std::string> lines;
+    for (const auto &kv : got)
+    {
+        bits |= (1u << static_cast<std::uint32_t> (kv.first - lo));
+        lines.push_back (kv.second);
+    }
+    if (!lines.empty ()) digest = runanchor::chainDigest (lines);
+}
+
 }   // namespace
 
 int main (int argc, char **argv)
@@ -932,10 +983,15 @@ int main (int argc, char **argv)
                                             break;
                                         }
                             }
+                            // M73：按锚记下的那个序号窗口重算一遍（不跟着账往前走）
+                            runanchor::WindowProbe winProbe;
+                            if (anchorWatch.winSeen)
+                                windowOfRuns (runsPath, anchorWatch.winK, runanchor::kWindow,
+                                              winProbe.bits, winProbe.digest);
                             anchorVerdict = runanchor::audit (anchorWatch, runsLog.droppedKnown,
                                                               runsLog.dropped, rowsNow, maxSeqNow,
                                                               wallNow, chainOfRuns (runsPath),
-                                                              probe);
+                                                              probe, winProbe);
                             // 锚自己坏了（缺号/重号/回退）改的是「锚还能不能信」，
                             // 不是「账有没有问题」—— 出声，但不动退出码（M65 的老口径）。
                             if (anchorVerdict.code == runanchor::kDroppedLost ||
@@ -945,7 +1001,9 @@ int main (int argc, char **argv)
                                 anchorVerdict.code == runanchor::kTampered ||
                                 anchorVerdict.code == runanchor::kChainChanged ||
                                 anchorVerdict.code == runanchor::kRowChanged ||
-                                anchorVerdict.code == runanchor::kRowGone)
+                                anchorVerdict.code == runanchor::kRowGone ||
+                                anchorVerdict.code == runanchor::kWindowChanged ||
+                                anchorVerdict.code == runanchor::kWindowSet)
                                 g_anchorBad = true;
                         }
                     }
@@ -1053,6 +1111,20 @@ int main (int argc, char **argv)
                                     al.row      = Sha256::hex (Sha256::ofText (
                                                      audit::runLineBodyVer (re, writeVer)))
                                                  .substr (0, 8);
+                                    // M73：再记「序号窗口的指纹」—— 右端就是这一行的序号，
+                                    // 下一次比的还是这一批序号，不会被新追加的行撑走。
+                                    {
+                                        std::uint32_t wb = 0;
+                                        std::string   wd;
+                                        windowOfRuns (runsPath, re.seq, runanchor::kWindow, wb,
+                                                      wd);
+                                        if (wb != 0 && !wd.empty ())
+                                        {
+                                            al.winKnown = true;
+                                            al.winBits  = wb;
+                                            al.winSha   = wd;
+                                        }
+                                    }
                                     anchorWrote = appendAnchor (anchorPath, al, *key, anchorFresh,
                                                                 anchorWhy);
                                 }
@@ -1481,6 +1553,10 @@ int main (int argc, char **argv)
                                     std::printf ("  （这一条按序号认人，不看条数：删几行、再补几行，"
                                                  "条数一变 M71 就不比了，锚记过的那一行却还认得出来。"
                                                  " 被滚出去的不算 —— 滚是从头上滚，序号比窗口还老就不问了）\n");
+                                else if (anchorVerdict.code == runanchor::kWindowChanged)
+                                    std::printf ("  （这一条比的是「同一批序号上的那几条」："
+                                                 "条数怎么变都比，删中间几行、末尾再补几行也躲不过。"
+                                                 " 窗口里的行被滚出去了就说条数对不上、不比 —— 不冤枉滚动）\n");
                                 else
                                     std::printf ("  （锚只增不减，它记过的最大值就是下界。账变得比它小 ——"
                                                  " 不管是签名被抹掉了，还是改完又重签了一遍，都躲不过这一条）\n");
@@ -1493,6 +1569,11 @@ int main (int argc, char **argv)
                                      anchorWatch.lines > 0)
                                 std::printf ("  （这份锚还是 M71 的格式，没记「最后那一行是谁」："
                                              "删几行再补几行、条数一变，这一趟还看不出来。"
+                                             "这一趟起按新格式记）\n");
+                            else if (anchorWatch.rowSeen && !anchorWatch.winSeen &&
+                                     anchorWatch.lines > 0)
+                                std::printf ("  （这份锚还是 M72 的格式，没记「序号窗口的指纹」："
+                                             "删中间几行、末尾再补几行这类改法，这一趟还看不出来。"
                                              "这一趟起按新格式记）\n");
                             else if (!anchorWrote && key == nullptr)
                                 std::printf ("  （这次没带密钥，锚没写 —— 锚行要 MAC，没 MAC 的锚谁都能改）\n");

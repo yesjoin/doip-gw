@@ -49,6 +49,18 @@
 //     同一个序号还在，但行指纹不一样 → 那一行被换过
 //     同一个序号不在了（还在看得见的窗口里）→ 那一行被删了
 //   被滚出去的不算（滚是从头上滚，序号比窗口还老就说明它已经归档走远了）。
+//
+// 【M73：M71 看得宽但一改条数就闭眼，M72 睁着眼却只认最后那一行】
+//   删掉中间三行、末尾再补四行：条数变了（M71 不比），最后一行没动（M72 不响），
+//   序号还接得上（M65 不管）—— 又安静地过去了。
+//   所以 M73 让锚再记一段**按序号窗口的**东西：
+//       WIN=<8hex 位图> <32hex 指纹>     窗口 = 序号落在 [K-31, K] 的那 32 个位置
+//   位图第 i 位 = 「第 K-31+i 行当时在不在」，指纹 = 那些行按序号滚出来的摘要。
+//   K 是那一趟锚自己记下的最大序号，**这个窗口不跟着账往前走**，
+//   所以追加进来的新行不会把窗口撑走，下一趟比的就是同一批序号。
+//   两件事分开说：位图不一样 → 该在的不在 / 不该在的冒出来；位图一样而指纹不一样
+//   → 序号一个不多一个不少，内容被换了。条数怎么变都比 —— 它对齐的是「序号」。
+//   窗口里整段已经被滚出去（keep 太小）→ 位图对不上 → 只说「对不上」，不定案。
 // ============================================================================
 
 #include <cstddef>
@@ -66,9 +78,11 @@
 namespace doip {
 namespace runanchor {
 
-inline constexpr const char *kHeader    = "DOIPANCHOR 3";   // M72 写的版本
+inline constexpr const char *kHeader    = "DOIPANCHOR 4";   // M73 写的版本
+inline constexpr const char *kHeaderV3  = "DOIPANCHOR 3";   // M72 写的，还能读
 inline constexpr const char *kHeaderV2  = "DOIPANCHOR 2";   // M71 写的，还能读
 inline constexpr const char *kHeaderV1  = "DOIPANCHOR 1";   // M70 写的，还能读
+inline constexpr std::uint32_t kWindow  = 32;               // M73：按序号窗口比多少条
 inline constexpr const char *kMacTag    = " MAC=";
 inline constexpr const char *kDomain    = "doip-anchor|v1|";
 inline constexpr const char *kChainSeed = "doip-chain|v1|";  // 链指纹的域分离前缀
@@ -86,8 +100,19 @@ struct Line
     std::string   chain;                 // 32 位十六进制：整条链按顺序滚出来的
     bool          rowKnown     = false;  // M72：这一行有没有记「最后那一行是谁」
     std::string   row;                   // 8 位小写十六进制：那条行的行尾 sha
+    bool          winKnown     = false;  // M73：这一行有没有记「序号窗口」
+    std::uint32_t winBits      = 0;      // 窗口里哪些序号当时在（第 i 位 = 第 K-31+i 行）
+    std::string   winSha;                // 那些行按序号滚出来的指纹（32 位十六进制）
     std::string   mac;                   // 32 位十六进制
 };
+
+// 32 位位图 → 8 位小写十六进制（与解析那边一个字节都不许差）
+inline std::string bitsHex (std::uint32_t bits)
+{
+    char buf[16];
+    std::snprintf (buf, sizeof buf, "%08x", bits);
+    return std::string (buf);
+}
 
 // 「前面那一整段」：签的就是它，逐字节。
 inline std::string bodyOf (const Line &l)
@@ -106,6 +131,9 @@ inline std::string bodyOf (const Line &l)
     if (l.chainKnown && !l.chain.empty ()) body += " " + l.chain;
     // 行指纹排在链指纹后面：只有链指纹在，位置才 unambiguous（v3 行两样都有）。
     if (l.chainKnown && l.rowKnown && !l.row.empty ()) body += " " + l.row;
+    // M73：窗口（位图 + 指纹）排在最后，同样依附在链指纹之后。
+    if (l.chainKnown && l.winKnown && !l.winSha.empty ())
+        body += " " + bitsHex (l.winBits) + " " + l.winSha;
     return body;
 }
 
@@ -171,11 +199,11 @@ inline bool parseLine (const std::string &lineIn, Line &out, std::string &why, b
         }
     }
     if (f.empty () || f[0] != "A") return false;
-    // A + 六段 = M70；再加链指纹 = M71；再加「最后那一行」= M72。
-    // 三个都收：升级当天不能等于「锚全坏了」。
-    if (f.size () != 7 && f.size () != 8 && f.size () != 9)
+    // A + 六段 = M70；+链指纹 = M71；+最后一行 = M72；+窗口（条数、指纹）= M73。
+    // 四个都收：升级当天不能等于「锚全坏了」。
+    if (f.size () < 7 || f.size () > 11 || f.size () == 10)
     {
-        why = "A 行不是六段（或七段、八段）";
+        why = "A 行的段数不对（六到九段，或者十一段）";
         return true;
     }
 
@@ -209,7 +237,7 @@ inline bool parseLine (const std::string &lineIn, Line &out, std::string &why, b
         out.chain      = f[7];
         out.chainKnown = true;
     }
-    if (f.size () == 9)
+    if (f.size () >= 9)
     {
         // M72：最后那一行的行尾 sha —— 与历史行本身用的是同一种 8 位小写十六进制
         if (f[8].size () != 8) { why = "最后一行的指纹长度不对"; return true; }
@@ -221,6 +249,26 @@ inline bool parseLine (const std::string &lineIn, Line &out, std::string &why, b
             }
         out.row      = f[8];
         out.rowKnown = true;
+    }
+    if (f.size () == 11)
+    {
+        // 位图：8 位十六进制 = 32 位，第 i 位 = 「第 K-31+i 行当时在不在」
+        if (f[9].size () != 8) { why = "窗口位图长度不对"; return true; }
+        std::uint32_t bits = 0;
+        for (char c : f[9])
+        {
+            int v;
+            if (c >= '0' && c <= '9')      v = c - '0';
+            else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+            else { why = "窗口位图不是十六进制"; return true; }
+            bits = (bits << 4) | static_cast<std::uint32_t> (v);
+        }
+        if (f[10].size () != runstamp::kSigLen) { why = "窗口指纹长度不对"; return true; }
+        for (char c : f[10])
+            if (!runstamp::isHex (c)) { why = "窗口指纹不是十六进制"; return true; }
+        out.winBits  = bits;
+        out.winSha   = f[10];
+        out.winKnown = true;
     }
     return true;
 }
@@ -249,6 +297,11 @@ struct Watch
     bool          rowSeen     = false;
     std::uint32_t rowSeq      = 0;
     std::string   rowSha;
+    // M73：最后一条**记了窗口（位图 + 指纹）**的锚行（窗口的 K 就是那一行的 maxSeq）
+    bool          winSeen     = false;
+    std::uint32_t winK        = 0;
+    std::uint32_t winBits     = 0;
+    std::string   winSha;
     std::string   why;
 };
 
@@ -265,11 +318,12 @@ inline Watch watchOf (const std::string &text, const auth::Secret *key)
         {
             first = false;
             if (line.rfind (kHeader, 0) == 0) continue;
+            if (line.rfind (kHeaderV3, 0) == 0) continue;   // M72 写的锚照样读
             if (line.rfind (kHeaderV2, 0) == 0) continue;   // M71 写的锚照样读
             if (line.rfind (kHeaderV1, 0) == 0) continue;   // M70 写的锚照样读
             if (line.empty ()) continue;
-            w.why = "锚的头不是 " + std::string (kHeader) + "（也不是 " + kHeaderV2 + " / " +
-                    kHeaderV1 + "）";
+            w.why = "锚的头不是 " + std::string (kHeader) + "（也不是 " + kHeaderV3 + " / " +
+                    kHeaderV2 + " / " + kHeaderV1 + "）";
             ++w.badLines;
             continue;
         }
@@ -323,6 +377,13 @@ inline Watch watchOf (const std::string &text, const auth::Secret *key)
             w.rowSeq  = got[i].maxSeq;             // 锚行里的 maxSeq 就是那一行的序号
             w.rowSha  = got[i].row;
         }
+        if (got[i].winKnown)                       // 同上：取最后一条记过的
+        {
+            w.winSeen = true;
+            w.winK    = got[i].maxSeq;             // 窗口以那一行的 maxSeq 为右端
+            w.winBits = got[i].winBits;
+            w.winSha  = got[i].winSha;
+        }
     }
     w.lines = got.size ();
     if (!got.empty ()) w.lastLineSeq = got.back ().seq;
@@ -341,7 +402,9 @@ enum Code
     kAnchorBroken = 6,  // 锚自己缺号 / 重号 / 回退
     kChainChanged = 7,  // M71：条数一样，链上内容却换了（删一行补一行 / 原地改）
     kRowChanged   = 8,  // M72：锚记过的那个序号还在，但那一行不是原来那一行了
-    kRowGone      = 9   // M72：锚记过的那个序号不见了（而它本来还在窗口里）
+    kRowGone      = 9,  // M72：锚记过的那个序号不见了（而它本来还在窗口里）
+    kWindowChanged = 10, // M73：同一批序号还在、条数也一样，内容却换了
+    kWindowSet     = 11  // M73：窗口里该在的不在、不该在的冒出来了
 };
 
 // M72：调用方去账里「按序号认人」，结果放在这里。
@@ -353,6 +416,14 @@ struct RowProbe
     std::string sha;               // 找到时：那一行的行尾 sha（8 位小写十六进制）
 };
 
+// M73：调用方按「锚记下的那个序号窗口」重算一遍，结果放在这里。
+// 比两件事：窗口里**哪些序号在**（位图，条数怎么变都比），以及**那些行的内容**（指纹）。
+struct WindowProbe
+{
+    std::uint32_t bits   = 0;  // 现在窗口里哪些序号在（直接与锚记的位图比）
+    std::string   digest;      // 窗口里的行按序号滚出来的指纹（一条都没有就留空）
+};
+
 struct Verdict
 {
     Code        code = kAgree;
@@ -362,7 +433,8 @@ struct Verdict
 inline Verdict audit (const Watch &w, bool nowDroppedKnown, std::uint64_t nowDropped,
                       std::uint64_t nowRows, std::uint32_t nowMaxSeq, std::uint64_t nowWall,
                       const std::string &nowChain = std::string (),
-                      const RowProbe &probe = RowProbe ())
+                      const RowProbe &probe = RowProbe (),
+                      const WindowProbe &win = WindowProbe ())
 {
     Verdict v;
     if (w.badMac > 0)
@@ -432,6 +504,52 @@ inline Verdict audit (const Watch &w, bool nowDroppedKnown, std::uint64_t nowDro
             return v;
         }
     }
+    // M73：按锚记下的那个序号窗口重算，比「同一批序号上的内容」——
+    // 条数怎么变都比，这是 M71（条数一样才比）和 M72（只认最后一行）都够不着的那一段。
+    if (w.winSeen)
+    {
+        const std::uint32_t lo = (w.winK + 1 > kWindow) ? (w.winK + 1 - kWindow) : 1;
+        if (win.bits != w.winBits)
+        {
+            const std::uint32_t ext  = win.bits & ~w.winBits;
+            const std::uint32_t miss = w.winBits & ~win.bits;
+            if (ext != 0)
+            {
+                // 窗口里冒出一行锚没记过的 —— 序号被重排过，不是滚动
+                std::uint32_t i = 0;
+                while (((ext >> i) & 1u) == 0) ++i;
+                v.code = kWindowSet;
+                v.why  = "锚没记过第 " + std::to_string (lo + i) +
+                         " 行，账里窗口内却冒出这一行";
+                return v;
+            }
+            if (miss != 0 && win.bits != 0)
+            {
+                std::uint32_t low = 0;
+                while (((win.bits >> low) & 1u) == 0) ++low;
+                if ((miss >> low) != 0)
+                {
+                    // 缺的行不在最底下 —— 不是滚出去，是被删了
+                    std::uint32_t i = low;
+                    while (((miss >> i) & 1u) == 0) ++i;
+                    v.code = kWindowSet;
+                    v.why  = "锚记过第 " + std::to_string (lo + i) +
+                             " 行在窗口里，账里却找不到了（比它新的都还在，不是滚出去的）";
+                    return v;
+                }
+            }
+            // 缺的全在「现在最老的那一行」下面 / 窗口整个滚没了：滚动，不比
+            return v;
+        }
+        if (!w.winSha.empty () && !win.digest.empty () && win.digest != w.winSha)
+        {
+            v.code = kWindowChanged;
+            v.why  = "第 " + std::to_string (lo) + "～" + std::to_string (w.winK) +
+                     " 行这一窗口里，序号一个不多一个不少，内容却换了（" +
+                     w.winSha.substr (0, 8) + " ≠ " + win.digest.substr (0, 8) + "）";
+            return v;
+        }
+    }
     return v;
 }
 
@@ -449,6 +567,8 @@ inline const char *codeWords (Code c)
     case kChainChanged: return "账里的行被换过";
     case kRowChanged:   return "锚记过的那一行被换过";
     case kRowGone:      return "锚记过的那一行不见了";
+    case kWindowChanged: return "同一批序号上的内容被换过";
+    case kWindowSet:     return "窗口里该在的行不见了（或者多出来了）";
     }
     return "?";
 }

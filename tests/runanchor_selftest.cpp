@@ -280,6 +280,64 @@ int main ()
         ck (w.lines == 1 && !w.chainSeen && !w.rowSeen, "G10 M70 的 v1 锚照样读（三个版本都认）");
     }
 
+    std::printf ("== H 同一批序号上的内容（M73）==\n");
+    {
+        ra::Line l = mk (4, 100, 1764000300, 0, true, 6, 8);
+        l.chainKnown = true;
+        l.chain      = ra::chainDigest ({"R 1"});
+        l.rowKnown   = true;
+        l.row        = "a1b2c3d4";
+        l.winKnown   = true;
+        l.winBits    = 0xF0u;   // 第 5～8 行在（窗口右端是 8，位图的第 0 位 = 第 1 行）
+        l.winSha     = ra::chainDigest ({"R 5", "R 6", "R 7", "R 8"});
+        const std::string s = ra::lineOf (l, kA);
+        ck (s.find (" 000000f0 " + l.winSha + " MAC=") != std::string::npos,
+            "H1 v4 行把「窗口位图 + 窗口指纹」写在行指纹后面、MAC 前面");
+        ra::Line    back;
+        std::string why;
+        bool        shaped = false;
+        ck (ra::parseLine (s, back, why, shaped) && back.winKnown && back.winBits == 0xF0u &&
+                back.winSha == l.winSha,
+            "H2 十一段的行读得回来（位图按 8 位十六进制，一个字节都不许少）");
+        const ra::Watch w = ra::watchOf (std::string (ra::kHeader) + "\n" + s, &kA);
+        ck (w.winSeen && w.winK == 8 && w.winBits == 0xF0u,
+            "H3 窗口的右端就是锚行里的 maxSeq（不跟着账往前走）");
+        ra::WindowProbe p;
+        p.bits   = 0xF0u;
+        p.digest = l.winSha;
+        ck (ra::audit (w, true, 0, 9, 9, 1764000400, "", ra::RowProbe (), p).code == ra::kAgree,
+            "H4 同一批序号、内容也一样 → 沉默（条数从 6 变成 9 也比）");
+        p.digest = ra::chainDigest ({"R 5", "R 9", "R 7", "R 8"});
+        ck (ra::audit (w, true, 0, 9, 9, 1764000400, "", ra::RowProbe (), p).code ==
+                ra::kWindowChanged,
+            "H5 ★ 序号一个不多一个不少、内容被换 → 抓（M71 条数变了不比，M72 只看最后一行）");
+        p.digest = l.winSha;
+        p.bits   = 0xD0u;   // 中间少了第 6 行（位图的第 5 位）
+        ck (ra::audit (w, true, 0, 9, 9, 1764000400, "", ra::RowProbe (), p).code == ra::kWindowSet,
+            "H6 ★ 窗口中间少了一行（比它新的都还在）→ 抓，不是滚动");
+        p.bits = 0xE0u;     // 最底下那行滚出去了
+        ck (ra::audit (w, true, 0, 9, 9, 1764000400, "", ra::RowProbe (), p).code == ra::kAgree,
+            "H7 缺的全在最底下 → 是滚出去，不比，不冤枉");
+        p.bits = 0xF8u;     // 第 4 行冒出来了
+        ck (ra::audit (w, true, 0, 9, 9, 1764000400, "", ra::RowProbe (), p).code == ra::kWindowSet,
+            "H8 ★ 窗口里冒出锚没记过的一行（序号被重排）→ 抓");
+    }
+    {
+        ra::Line l = mk (1, 1, 100, 0, true, 3, 3);
+        l.chainKnown = true;
+        l.chain      = ra::chainDigest ({"R 1"});
+        l.rowKnown   = true;
+        l.row        = "11112222";
+        const ra::Watch w =
+            ra::watchOf (std::string (ra::kHeaderV3) + "\n" + ra::lineOf (l, kA), &kA);
+        ck (w.rowSeen && !w.winSeen, "H9 M72 写的 v3 锚读得回来，但没有「序号窗口」");
+        ra::WindowProbe p;
+        p.bits   = 0xFFu;
+        p.digest = ra::chainDigest ({"R 9"});
+        ck (ra::audit (w, true, 0, 4, 4, 100, "", ra::RowProbe (), p).code == ra::kAgree,
+            "H10 老锚不比窗口（不拿「没记」当「对不上」）");
+    }
+
     std::printf ("\n通过 %d 项，失败 %d 项\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
